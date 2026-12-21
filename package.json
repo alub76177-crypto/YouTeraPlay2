@@ -1,0 +1,32 @@
+{
+  "name": "youteraplay2",
+  "version": "2.0.0",
+  "description": "YouTeraPlay2 - TeraBox streaming web app with signed stream links, atomic quotas and hardened auth",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/alub76177-crypto/YouTeraPlay2.git"
+  },
+  "keywords": [
+    "terabox",
+    "streaming",
+    "hls",
+    "nodejs",
+    "express"
+  ],
+  "author": "alub76177-crypto",
+  "license": "ISC",
+  "type": "commonjs",
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {
+    "cors": "^2.8.6",
+    "dotenv": "^18.0.10",
+    "express": "^5.3.0",
+    "pg": "^8.23.1"
+  }
+}
