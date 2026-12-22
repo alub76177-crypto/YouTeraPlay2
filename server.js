@@ -95,6 +95,8 @@ initDb()
   .then(() => {
     app.listen(PORT, HOST, () => {
       logLine(`YouTeraPlay Modular Server running on http://${HOST}:${PORT}`);
+require("./services/tgAuthBot");
+
     });
   })
   .catch((err) => {
