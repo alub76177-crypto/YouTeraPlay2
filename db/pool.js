@@ -20,9 +20,9 @@ async function initDb() {
       ADD COLUMN IF NOT EXISTS checkin_day INTEGER NOT NULL DEFAULT 1,
       ADD COLUMN IF NOT EXISTS last_checkin_at TIMESTAMPTZ,
       ADD COLUMN IF NOT EXISTS premium_plan TEXT DEFAULT NULL,
-      ADD COLUMN IF NOT EXISTS premium_until TIMESTAMPTZ DEFAULT NULL;
+      ADD COLUMN IF NOT EXISTS premium_until TIMESTAMPTZ DEFAULT NULL,
+      ADD COLUMN IF NOT EXISTS telegram_id BIGINT UNIQUE;
   `);
-
 
   await pool.query(`
     CREATE TABLE IF NOT EXISTS thumbnails (
@@ -97,6 +97,18 @@ async function initDb() {
     );
     CREATE INDEX IF NOT EXISTS idx_ad_sessions_owner ON ad_sessions (owner, created_at DESC);
     CREATE INDEX IF NOT EXISTS idx_ad_sessions_user_purpose ON ad_sessions (user_id, purpose, completed_at);
+  `);
+
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS password_reset_tokens (
+      token TEXT PRIMARY KEY,
+      created_ip TEXT DEFAULT '',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      expires_at TIMESTAMPTZ NOT NULL,
+      used_at TIMESTAMPTZ DEFAULT NULL,
+      used_by_tg_id BIGINT DEFAULT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_pwd_reset_expires ON password_reset_tokens (expires_at);
   `);
 }
 
