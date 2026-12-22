@@ -16,7 +16,6 @@ const scryptAsync = (pw, salt, len) =>
     crypto.scrypt(pw, salt, len, (e, k) => (e ? reject(e) : resolve(k)))
   );
 
-// Exact same hashing as routes/authRoutes.js
 async function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString("hex");
   const hash = (await scryptAsync(password, salt, 64)).toString("hex");
@@ -121,11 +120,13 @@ function getActiveState(chatId) {
 async function handleResetTokenSubmission(chatId, tgId, resetToken) {
   const cleanToken = resetToken.toLowerCase();
 
-  // Verify token exists, is unused, not expired, and not claimed by another Telegram user
+  // Strictly match token with its linked user account
   const tokRes = await pool.query(
-    `SELECT token, expires_at, used_at, used_by_tg_id
-     FROM password_reset_tokens
-     WHERE token = $1`,
+    `SELECT t.token, t.user_id, t.email, t.expires_at, t.used_at, t.used_by_tg_id,
+            u.username, u.email AS current_email, u.telegram_id
+     FROM password_reset_tokens t
+     LEFT JOIN users u ON u.id = t.user_id
+     WHERE t.token = $1`,
     [cleanToken]
   );
 
@@ -138,12 +139,29 @@ async function handleResetTokenSubmission(chatId, tgId, resetToken) {
   }
 
   const tokRow = tokRes.rows[0];
+  if (!tokRow.user_id || !tokRow.telegram_id) {
+    return sendMessage(
+      chatId,
+      `❌ <b>Invalid Reset Token</b>\n\n` +
+        `This token is not linked to an active Telegram account. Please generate a new token from the website.`
+    );
+  }
+
   const isExpired = new Date(tokRow.expires_at).getTime() <= Date.now();
   if (tokRow.used_at || isExpired) {
     return sendMessage(
       chatId,
       `⏳ <b>Token Expired or Already Used</b>\n\n` +
         `Reset tokens are valid for <b>15 minutes</b> and can only be used once. Please generate a new token on the website.`
+    );
+  }
+
+  // Only the actual Telegram owner of this account can use the token
+  if (String(tokRow.telegram_id) !== String(tgId)) {
+    return sendMessage(
+      chatId,
+      `🚫 <b>Unauthorized Token</b>\n\n` +
+        `This reset token belongs to a different Telegram account. Please open this bot from the Telegram account linked to that Gmail.`
     );
   }
 
@@ -155,38 +173,21 @@ async function handleResetTokenSubmission(chatId, tgId, resetToken) {
     );
   }
 
-  // Find account belonging to this Telegram user
-  const userRes = await pool.query(
-    "SELECT id, username, email FROM users WHERE telegram_id = $1",
-    [tgId]
-  );
-
-  if (userRes.rows.length === 0) {
-    return sendMessage(
-      chatId,
-      `⚠️ <b>No Linked Account Found</b>\n\n` +
-        `There is no YouTeraPlay account linked to your Telegram ID yet.\n` +
-        `Tap /start to create a new account.`
-    );
-  }
-
-  const user = userRes.rows[0];
-
-  // Bind token to this Telegram user so nobody else can claim it
   await pool.query(
     `UPDATE password_reset_tokens
      SET used_by_tg_id = $1
-     WHERE token = $2 AND used_at IS NULL AND (used_by_tg_id IS NULL OR used_by_tg_id = $1)`,
-    [tgId, cleanToken]
+     WHERE token = $2 AND used_at IS NULL AND user_id = $3
+       AND (used_by_tg_id IS NULL OR used_by_tg_id = $1)`,
+    [tgId, cleanToken, tokRow.user_id]
   );
 
   userSteps.set(chatId, {
     flow: "reset",
     step: "choose",
     tgId,
-    userId: user.id,
-    username: user.username,
-    email: user.email,
+    userId: tokRow.user_id,
+    username: tokRow.username,
+    email: tokRow.current_email,
     token: cleanToken,
     updatedAt: Date.now()
   });
@@ -194,8 +195,8 @@ async function handleResetTokenSubmission(chatId, tgId, resetToken) {
   return sendMessage(
     chatId,
     `✅ <b>Reset Token Verified!</b>\n\n` +
-      `👤 <b>Username:</b> ${escapeHtml(user.username)}\n` +
-      `📧 <b>Current Gmail:</b> <code>${escapeHtml(user.email)}</code>\n\n` +
+      `👤 <b>Username:</b> ${escapeHtml(tokRow.username)}\n` +
+      `📧 <b>Current Gmail:</b> <code>${escapeHtml(tokRow.current_email)}</code>\n\n` +
       `Choose what you would like to update:`,
     {
       reply_markup: {
@@ -227,11 +228,11 @@ async function handleCallbackQuery(cb) {
     );
   }
 
-  // Re-check token validity
   const tokCheck = await pool.query(
     `SELECT token FROM password_reset_tokens
-     WHERE token = $1 AND used_at IS NULL AND expires_at > NOW() AND used_by_tg_id = $2`,
-    [state.token, tgId]
+     WHERE token = $1 AND user_id = $2 AND used_at IS NULL
+       AND expires_at > NOW() AND used_by_tg_id = $3`,
+    [state.token, state.userId, tgId]
   );
 
   if (tokCheck.rows.length === 0) {
@@ -288,7 +289,6 @@ async function handleMessage(msg) {
   }
 
   try {
-    // /cancel command
     if (text === "/cancel") {
       if (userSteps.delete(chatId)) {
         return sendMessage(
@@ -302,11 +302,9 @@ async function handleMessage(msg) {
       );
     }
 
-    // /start command
     if (text === "/start" || text.startsWith("/start ")) {
       userSteps.delete(chatId);
 
-      // Support deep-link token if ever passed: /start <32-char-token>
       const startArg = text.slice(6).trim();
       if (RESET_TOKEN_REGEX.test(startArg)) {
         return await handleResetTokenSubmission(chatId, tgId, startArg);
@@ -357,8 +355,6 @@ async function handleMessage(msg) {
     }
 
     const state = getActiveState(chatId);
-
-    // Detect 32-character reset token unless currently typing a password
     const isTypingPassword =
       state && (state.step === "password" || state.step === "reset_new_password");
 
@@ -469,7 +465,6 @@ async function handleMessage(msg) {
 
         logLine(`TG BOT SIGNUP: id=${inserted.rows[0].id} tgId=${state.tgId}`);
 
-        // 1) Permanent success + login link message
         await sendMessage(
           chatId,
           `🎉 <b>Account Created Successfully!</b>\n\n` +
@@ -477,7 +472,6 @@ async function handleMessage(msg) {
           replyMarkup ? { reply_markup: replyMarkup } : {}
         );
 
-        // 2) Temporary 60-second credentials card (auto-deletes after 60s)
         await sendTemporaryCredentials(chatId, {
           heading: "Your Login Credentials (Auto-Deletes in 60s)",
           username: state.username,
@@ -551,13 +545,13 @@ async function handleMessage(msg) {
         try {
           await client.query("BEGIN");
 
-          // Atomically consume the reset token
           const consumed = await client.query(
             `UPDATE password_reset_tokens
              SET used_at = NOW()
-             WHERE token = $1 AND used_at IS NULL AND expires_at > NOW() AND used_by_tg_id = $2
+             WHERE token = $1 AND user_id = $2 AND used_at IS NULL
+               AND expires_at > NOW() AND used_by_tg_id = $3
              RETURNING token`,
-            [state.token, tgId]
+            [state.token, state.userId, tgId]
           );
 
           if (consumed.rowCount === 0) {
@@ -636,13 +630,20 @@ async function startPolling() {
       ALTER TABLE users ADD COLUMN IF NOT EXISTS telegram_id BIGINT UNIQUE;
       CREATE TABLE IF NOT EXISTS password_reset_tokens (
         token TEXT PRIMARY KEY,
+        user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        email TEXT,
         created_ip TEXT DEFAULT '',
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         expires_at TIMESTAMPTZ NOT NULL,
         used_at TIMESTAMPTZ DEFAULT NULL,
         used_by_tg_id BIGINT DEFAULT NULL
       );
+      ALTER TABLE password_reset_tokens
+        ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+        ADD COLUMN IF NOT EXISTS email TEXT;
       CREATE INDEX IF NOT EXISTS idx_pwd_reset_expires ON password_reset_tokens (expires_at);
+      CREATE INDEX IF NOT EXISTS idx_pwd_reset_user ON password_reset_tokens (user_id);
+      DELETE FROM password_reset_tokens WHERE user_id IS NULL;
     `);
   } catch (err) {
     logLine(`TG BOT DB check error: ${err.message}`);
@@ -656,7 +657,6 @@ async function startPolling() {
     ]
   }).catch(() => {});
 
-  // Cleanup stale in-memory states & old expired DB tokens every 5 minutes
   setInterval(async () => {
     const now = Date.now();
     for (const [chatId, state] of userSteps.entries()) {
