@@ -7,7 +7,9 @@ const SITE_URL = (process.env.PUBLIC_BASE || "http://localhost:8000").trim();
 const API_BASE = token ? `https://api.telegram.org/bot${token}` : "";
 
 const SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes
-const CREDENTIALS_AUTO_DELETE_MS = 60 * 1000; // 60 seconds
+const CREDENTIALS_AUTO_DELETE_SECONDS = 60; // sirf yahan badlo, message text khud update hoga
+const CREDENTIALS_AUTO_DELETE_MS = CREDENTIALS_AUTO_DELETE_SECONDS * 1000;
+const DELETE_SWEEP_MS = 5000; // pending deletes har 5s check
 const GMAIL_REGEX = /^[a-z0-9._%+-]+@gmail\.com$/;
 const RESET_TOKEN_REGEX = /^[a-f0-9]{32}$/i;
 
@@ -68,12 +70,19 @@ async function sendMessage(chatId, text, extra = {}) {
   }
 }
 
-function deleteMessage(chatId, messageId) {
-  if (!messageId) return Promise.resolve();
-  return tgCall("deleteMessage", {
-    chat_id: chatId,
-    message_id: messageId
-  }).catch(() => {});
+// true = kaam khatam (delete ho gaya ya kabhi ho hi nahi sakta), false = baad mein retry
+async function deleteMessage(chatId, messageId) {
+  if (!messageId) return true;
+  try {
+    const data = await tgCall("deleteMessage", { chat_id: chatId, message_id: messageId });
+    if (data && data.ok) return true;
+    const reason = (data && data.description) || "unknown";
+    logLine(`TG deleteMessage failed (msg=${messageId}): ${reason}`);
+    return /message to delete not found|message can't be deleted|chat not found|bot was blocked/i.test(reason);
+  } catch (err) {
+    logLine(`TG deleteMessage error (msg=${messageId}): ${err.message}`);
+    return false;
+  }
 }
 
 function answerCallbackQuery(callbackQueryId, text = "") {
@@ -83,11 +92,49 @@ function answerCallbackQuery(callbackQueryId, text = "") {
   }).catch(() => {});
 }
 
-function scheduleAutoDelete(chatId, messageId, delayMs = CREDENTIALS_AUTO_DELETE_MS) {
+let sweeping = false;
+
+// DB mein jo deletes due hain unhe chalao (restart/sleep ke baad bhi)
+async function sweepPendingDeletes() {
+  if (sweeping) return;
+  sweeping = true;
+  try {
+    const { rows } = await pool.query(
+      `SELECT chat_id, message_id FROM tg_pending_deletes
+       WHERE delete_at <= NOW() ORDER BY delete_at LIMIT 50`
+    );
+    for (const r of rows) {
+      if (await deleteMessage(r.chat_id, r.message_id)) {
+        await pool.query(
+          "DELETE FROM tg_pending_deletes WHERE chat_id = $1 AND message_id = $2",
+          [r.chat_id, r.message_id]
+        );
+      }
+    }
+    // Telegram 48 ghante se purane message delete nahi karne deta
+    await pool.query("DELETE FROM tg_pending_deletes WHERE delete_at < NOW() - INTERVAL '48 hours'");
+  } catch (err) {
+    logLine(`TG delete sweep error: ${err.message}`);
+  } finally {
+    sweeping = false;
+  }
+}
+
+async function scheduleAutoDelete(chatId, messageId, delayMs = CREDENTIALS_AUTO_DELETE_MS) {
   if (!messageId) return;
-  const t = setTimeout(() => {
-    deleteMessage(chatId, messageId);
-  }, delayMs);
+  let task = sweepPendingDeletes;
+  try {
+    await pool.query(
+      `INSERT INTO tg_pending_deletes (chat_id, message_id, delete_at)
+       VALUES ($1, $2, NOW() + ($3 || ' milliseconds')::INTERVAL)
+       ON CONFLICT DO NOTHING`,
+      [chatId, messageId, String(delayMs)]
+    );
+  } catch (err) {
+    logLine(`TG delete save error: ${err.message}`);
+    task = () => deleteMessage(chatId, messageId); // DB fail: kam se kam timer se
+  }
+  const t = setTimeout(task, delayMs + 500);
   if (typeof t.unref === "function") t.unref();
 }
 
@@ -98,10 +145,10 @@ async function sendTemporaryCredentials(chatId, { heading, username, email, pass
       `👤 <b>Username:</b> <code>${escapeHtml(username)}</code>\n` +
       `📧 <b>Gmail:</b> <code>${escapeHtml(email)}</code>\n` +
       `🔐 <b>Password:</b> <code>${escapeHtml(password)}</code>\n\n` +
-      `⏳ <i>Save these details now — this message will auto-delete in 60 seconds for your security.</i>`
+      `⏳ <i>Save these details now — this message will auto-delete in ${CREDENTIALS_AUTO_DELETE_SECONDS} seconds for your security.</i>`
   );
   if (sent && sent.ok && sent.result && sent.result.message_id) {
-    scheduleAutoDelete(chatId, sent.result.message_id, CREDENTIALS_AUTO_DELETE_MS);
+    await scheduleAutoDelete(chatId, sent.result.message_id);
   }
 }
 
@@ -422,7 +469,7 @@ async function handleMessage(msg) {
           `✅ Gmail looks good!\n\n` +
             `🔐 <b>Step 3 of 3 — Set a Password</b>\n` +
             `Send a strong password (minimum <b>8 characters</b>).\n\n` +
-            `🛡️ <i>Your message will be deleted right away, and your full credentials will appear once for 60 seconds before auto-deleting.</i>`
+            `🛡️ <i>Your message will be deleted right away, and your full credentials will appear once for ${CREDENTIALS_AUTO_DELETE_SECONDS} seconds before auto-deleting.</i>`
         );
       }
 
@@ -473,7 +520,7 @@ async function handleMessage(msg) {
         );
 
         await sendTemporaryCredentials(chatId, {
-          heading: "Your Login Credentials (Auto-Deletes in 60s)",
+          heading: `Your Login Credentials (Auto-Deletes in ${CREDENTIALS_AUTO_DELETE_SECONDS}s)`,
           username: state.username,
           email: state.email,
           password: rawText
@@ -606,7 +653,7 @@ async function handleMessage(msg) {
         );
 
         await sendTemporaryCredentials(chatId, {
-          heading: "Your Updated Credentials (Auto-Deletes in 60s)",
+          heading: `Your Updated Credentials (Auto-Deletes in ${CREDENTIALS_AUTO_DELETE_SECONDS}s)`,
           username: state.username,
           email: finalEmail,
           password: rawText
@@ -648,6 +695,21 @@ async function startPolling() {
   } catch (err) {
     logLine(`TG BOT DB check error: ${err.message}`);
   }
+
+  try {
+    await pool.query(`
+      CREATE TABLE IF NOT EXISTS tg_pending_deletes (
+        chat_id BIGINT NOT NULL,
+        message_id BIGINT NOT NULL,
+        delete_at TIMESTAMPTZ NOT NULL,
+        PRIMARY KEY (chat_id, message_id)
+      )
+    `);
+  } catch (err) {
+    logLine(`TG delete table error: ${err.message}`);
+  }
+  sweepPendingDeletes(); // restart se pehle ke bache messages
+  setInterval(sweepPendingDeletes, DELETE_SWEEP_MS).unref();
 
   await tgCall("deleteWebhook", { drop_pending_updates: false }).catch(() => {});
   await tgCall("setMyCommands", {
