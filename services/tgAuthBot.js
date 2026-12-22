@@ -7,7 +7,9 @@ const SITE_URL = (process.env.PUBLIC_BASE || "http://localhost:8000").trim();
 const API_BASE = token ? `https://api.telegram.org/bot${token}` : "";
 
 const SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const CREDENTIALS_AUTO_DELETE_MS = 60 * 1000; // 60 seconds
 const GMAIL_REGEX = /^[a-z0-9._%+-]+@gmail\.com$/;
+const RESET_TOKEN_REGEX = /^[a-f0-9]{32}$/i;
 
 const scryptAsync = (pw, salt, len) =>
   new Promise((resolve, reject) =>
@@ -30,7 +32,6 @@ function escapeHtml(str) {
 }
 
 function getLoginMarkup() {
-  // Telegram inline URL buttons reject localhost/127.0.0.1
   if (/^https?:\/\/(?!localhost\b|127\.0\.0\.1\b|0\.0\.0\.0\b)/i.test(SITE_URL)) {
     return {
       inline_keyboard: [[{ text: "🚀 Login to YouTeraPlay", url: SITE_URL }]]
@@ -61,16 +62,48 @@ async function sendMessage(chatId, text, extra = {}) {
     if (data && !data.ok) {
       logLine(`TG sendMessage API error: ${data.description || "unknown"}`);
     }
+    return data;
   } catch (err) {
     logLine(`TG sendMessage error: ${err.message}`);
+    return null;
   }
 }
 
 function deleteMessage(chatId, messageId) {
+  if (!messageId) return Promise.resolve();
   return tgCall("deleteMessage", {
     chat_id: chatId,
     message_id: messageId
   }).catch(() => {});
+}
+
+function answerCallbackQuery(callbackQueryId, text = "") {
+  return tgCall("answerCallbackQuery", {
+    callback_query_id: callbackQueryId,
+    ...(text ? { text } : {})
+  }).catch(() => {});
+}
+
+function scheduleAutoDelete(chatId, messageId, delayMs = CREDENTIALS_AUTO_DELETE_MS) {
+  if (!messageId) return;
+  const t = setTimeout(() => {
+    deleteMessage(chatId, messageId);
+  }, delayMs);
+  if (typeof t.unref === "function") t.unref();
+}
+
+async function sendTemporaryCredentials(chatId, { heading, username, email, password }) {
+  const sent = await sendMessage(
+    chatId,
+    `🔑 <b>${escapeHtml(heading)}</b>\n\n` +
+      `👤 <b>Username:</b> <code>${escapeHtml(username)}</code>\n` +
+      `📧 <b>Gmail:</b> <code>${escapeHtml(email)}</code>\n` +
+      `🔐 <b>Password:</b> <code>${escapeHtml(password)}</code>\n\n` +
+      `⏳ <i>Save these details now — this message will auto-delete in 60 seconds for your security.</i>`
+  );
+  if (sent && sent.ok && sent.result && sent.result.message_id) {
+    scheduleAutoDelete(chatId, sent.result.message_id, CREDENTIALS_AUTO_DELETE_MS);
+  }
 }
 
 const userSteps = new Map();
@@ -85,6 +118,160 @@ function getActiveState(chatId) {
   return state;
 }
 
+async function handleResetTokenSubmission(chatId, tgId, resetToken) {
+  const cleanToken = resetToken.toLowerCase();
+
+  // Verify token exists, is unused, not expired, and not claimed by another Telegram user
+  const tokRes = await pool.query(
+    `SELECT token, expires_at, used_at, used_by_tg_id
+     FROM password_reset_tokens
+     WHERE token = $1`,
+    [cleanToken]
+  );
+
+  if (tokRes.rows.length === 0) {
+    return sendMessage(
+      chatId,
+      `❌ <b>Invalid Reset Token</b>\n\n` +
+        `This token was not found. Please request a fresh token from the <b>Login → Forgot Password</b> option on the website.`
+    );
+  }
+
+  const tokRow = tokRes.rows[0];
+  const isExpired = new Date(tokRow.expires_at).getTime() <= Date.now();
+  if (tokRow.used_at || isExpired) {
+    return sendMessage(
+      chatId,
+      `⏳ <b>Token Expired or Already Used</b>\n\n` +
+        `Reset tokens are valid for <b>15 minutes</b> and can only be used once. Please generate a new token on the website.`
+    );
+  }
+
+  if (tokRow.used_by_tg_id && String(tokRow.used_by_tg_id) !== String(tgId)) {
+    return sendMessage(
+      chatId,
+      `🚫 <b>Token Unavailable</b>\n\n` +
+        `This reset token is already linked to another session. Please generate a new token on the website.`
+    );
+  }
+
+  // Find account belonging to this Telegram user
+  const userRes = await pool.query(
+    "SELECT id, username, email FROM users WHERE telegram_id = $1",
+    [tgId]
+  );
+
+  if (userRes.rows.length === 0) {
+    return sendMessage(
+      chatId,
+      `⚠️ <b>No Linked Account Found</b>\n\n` +
+        `There is no YouTeraPlay account linked to your Telegram ID yet.\n` +
+        `Tap /start to create a new account.`
+    );
+  }
+
+  const user = userRes.rows[0];
+
+  // Bind token to this Telegram user so nobody else can claim it
+  await pool.query(
+    `UPDATE password_reset_tokens
+     SET used_by_tg_id = $1
+     WHERE token = $2 AND used_at IS NULL AND (used_by_tg_id IS NULL OR used_by_tg_id = $1)`,
+    [tgId, cleanToken]
+  );
+
+  userSteps.set(chatId, {
+    flow: "reset",
+    step: "choose",
+    tgId,
+    userId: user.id,
+    username: user.username,
+    email: user.email,
+    token: cleanToken,
+    updatedAt: Date.now()
+  });
+
+  return sendMessage(
+    chatId,
+    `✅ <b>Reset Token Verified!</b>\n\n` +
+      `👤 <b>Username:</b> ${escapeHtml(user.username)}\n` +
+      `📧 <b>Current Gmail:</b> <code>${escapeHtml(user.email)}</code>\n\n` +
+      `Choose what you would like to update:`,
+    {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: "📧 Change Email & Password", callback_data: "reset_both" }],
+          [{ text: "🔐 Change Password Only", callback_data: "reset_pass" }],
+          [{ text: "❌ Cancel", callback_data: "reset_cancel" }]
+        ]
+      }
+    }
+  );
+}
+
+async function handleCallbackQuery(cb) {
+  if (!cb || !cb.message || !cb.from) return;
+
+  const chatId = cb.message.chat.id;
+  const tgId = cb.from.id;
+  const action = String(cb.data || "");
+
+  await answerCallbackQuery(cb.id);
+
+  const state = getActiveState(chatId);
+  if (!state || state.flow !== "reset" || String(state.tgId) !== String(tgId)) {
+    return sendMessage(
+      chatId,
+      `⏳ <b>Reset Session Expired</b>\n\n` +
+        `Please paste your valid 32-character token again or generate a new one from the Login page.`
+    );
+  }
+
+  // Re-check token validity
+  const tokCheck = await pool.query(
+    `SELECT token FROM password_reset_tokens
+     WHERE token = $1 AND used_at IS NULL AND expires_at > NOW() AND used_by_tg_id = $2`,
+    [state.token, tgId]
+  );
+
+  if (tokCheck.rows.length === 0) {
+    userSteps.delete(chatId);
+    return sendMessage(
+      chatId,
+      `⏳ <b>Token Expired</b>\n\n` +
+        `Your 15-minute reset token has expired. Please generate a new token from the website.`
+    );
+  }
+
+  state.updatedAt = Date.now();
+
+  if (action === "reset_cancel") {
+    userSteps.delete(chatId);
+    return sendMessage(chatId, "❌ <b>Account Recovery Cancelled.</b>");
+  }
+
+  if (action === "reset_pass") {
+    state.mode = "pass_only";
+    state.step = "reset_new_password";
+    return sendMessage(
+      chatId,
+      `🔐 <b>Change Password</b>\n\n` +
+        `Send your new password (minimum <b>8 characters</b>).\n\n` +
+        `🛡️ <i>Your password message will be deleted immediately after you send it.</i>`
+    );
+  }
+
+  if (action === "reset_both") {
+    state.mode = "email_and_pass";
+    state.step = "reset_new_email";
+    return sendMessage(
+      chatId,
+      `📧 <b>Step 1 of 2 — New Gmail Address</b>\n\n` +
+        `Send the new <code>@gmail.com</code> address you want to link to your account:`
+    );
+  }
+}
+
 async function handleMessage(msg) {
   if (!msg || !msg.chat || !msg.from) return;
 
@@ -93,7 +280,6 @@ async function handleMessage(msg) {
   const rawText = typeof msg.text === "string" ? msg.text : "";
   const text = rawText.trim();
 
-  // Agar signup ke beech sticker/photo bhej de
   if (!text) {
     if (getActiveState(chatId)) {
       return sendMessage(chatId, "⚠️ Please send a plain text message to continue.");
@@ -107,17 +293,25 @@ async function handleMessage(msg) {
       if (userSteps.delete(chatId)) {
         return sendMessage(
           chatId,
-          "❌ <b>Signup Cancelled</b>\n\nNo worries — send /start anytime whenever you're ready to create your account."
+          "❌ <b>Action Cancelled</b>\n\nSend /start to sign up, or paste a 32-character reset token to recover your account."
         );
       }
       return sendMessage(
         chatId,
-        "ℹ️ There is no active signup right now. Send /start to begin."
+        "ℹ️ Nothing is active right now. Send /start to sign up or paste a reset token."
       );
     }
 
     // /start command
     if (text === "/start" || text.startsWith("/start ")) {
+      userSteps.delete(chatId);
+
+      // Support deep-link token if ever passed: /start <32-char-token>
+      const startArg = text.slice(6).trim();
+      if (RESET_TOKEN_REGEX.test(startArg)) {
+        return await handleResetTokenSubmission(chatId, tgId, startArg);
+      }
+
       const existing = await pool.query(
         "SELECT id, username, email FROM users WHERE telegram_id = $1",
         [tgId]
@@ -125,7 +319,6 @@ async function handleMessage(msg) {
 
       if (existing.rows.length > 0) {
         const user = existing.rows[0];
-        userSteps.delete(chatId);
         const replyMarkup = getLoginMarkup();
         const linkLine = replyMarkup ? "" : `\n🔗 ${escapeHtml(SITE_URL)}`;
 
@@ -134,16 +327,22 @@ async function handleMessage(msg) {
           `👋 <b>Welcome back, ${escapeHtml(user.username)}!</b>\n\n` +
             `✅ Your YouTeraPlay account is already active.\n` +
             `📧 Gmail: <code>${escapeHtml(user.email)}</code>\n\n` +
-            `Sign in on the website using your registered Gmail & password.${linkLine}`,
+            `Log in on the website with your Gmail & password. Forgot your password? Tap <b>Forgot Password</b> on the Login page and paste your 32-character token here.${linkLine}`,
           replyMarkup ? { reply_markup: replyMarkup } : {}
         );
       }
 
-      userSteps.set(chatId, { step: "username", tgId, updatedAt: Date.now() });
+      userSteps.set(chatId, {
+        flow: "signup",
+        step: "username",
+        tgId,
+        updatedAt: Date.now()
+      });
+
       return sendMessage(
         chatId,
         `🎬 <b>Welcome to YouTeraPlay!</b>\n` +
-          `<i>Let's get your account set up in under 30 seconds.</i>\n\n` +
+          `<i>Let's create your account in under 30 seconds.</i>\n\n` +
           `👤 <b>Step 1 of 3 — Choose a Username</b>\n` +
           `Send the username you'd like to use (2–50 characters).\n\n` +
           `<i>Send /cancel anytime to stop.</i>`
@@ -153,161 +352,323 @@ async function handleMessage(msg) {
     if (text.startsWith("/")) {
       return sendMessage(
         chatId,
-        "ℹ️ Use /start to create your account or /cancel to reset."
+        "ℹ️ Send /start to create an account, /cancel to stop, or paste a 32-character reset token."
       );
     }
 
     const state = getActiveState(chatId);
+
+    // Detect 32-character reset token unless currently typing a password
+    const isTypingPassword =
+      state && (state.step === "password" || state.step === "reset_new_password");
+
+    if (!isTypingPassword && RESET_TOKEN_REGEX.test(text)) {
+      return await handleResetTokenSubmission(chatId, tgId, text);
+    }
+
     if (!state) {
       return sendMessage(
         chatId,
-        "👋 Tap /start to create your <b>YouTeraPlay</b> account."
+        "👋 Send /start to create your <b>YouTeraPlay</b> account, or paste a <b>32-character reset token</b> to recover your account."
       );
     }
 
     state.updatedAt = Date.now();
 
-    // Step 1: Username
-    if (state.step === "username") {
-      if (text.length < 2 || text.length > 50) {
+    // ================= SIGNUP FLOW =================
+    if (state.flow === "signup") {
+      if (state.step === "username") {
+        if (text.length < 2 || text.length > 50) {
+          return sendMessage(
+            chatId,
+            `⚠️ <b>Invalid Username</b>\n\n` +
+              `Your username must be between <b>2 and 50 characters</b>. Please try again:`
+          );
+        }
+
+        state.username = text;
+        state.step = "email";
         return sendMessage(
           chatId,
-          `⚠️ <b>Invalid Username</b>\n\n` +
-            `Your username must be between <b>2 and 50 characters</b>. Please try again:`
+          `✨ Nice to meet you, <b>${escapeHtml(state.username)}</b>!\n\n` +
+            `📧 <b>Step 2 of 3 — Enter Your Gmail</b>\n` +
+            `Please send a valid <code>@gmail.com</code> address:`
         );
       }
 
-      state.username = text;
-      state.step = "email";
-      return sendMessage(
-        chatId,
-        `✨ Nice to meet you, <b>${escapeHtml(state.username)}</b>!\n\n` +
-          `📧 <b>Step 2 of 3 — Enter Your Gmail</b>\n` +
-          `Please send a valid <code>@gmail.com</code> address:`
-      );
-    }
+      if (state.step === "email") {
+        const email = text.toLowerCase();
+        if (!GMAIL_REGEX.test(email) || email.length > 254) {
+          return sendMessage(
+            chatId,
+            `⚠️ <b>Invalid Gmail Address</b>\n\n` +
+              `Please enter a valid address ending with <code>@gmail.com</code> (e.g. <code>yourname@gmail.com</code>):`
+          );
+        }
 
-    // Step 2: Gmail check
-    if (state.step === "email") {
-      const email = text.toLowerCase();
-      if (!GMAIL_REGEX.test(email) || email.length > 254) {
+        const check = await pool.query(
+          "SELECT id FROM users WHERE email = $1",
+          [email]
+        );
+        if (check.rows.length > 0) {
+          return sendMessage(
+            chatId,
+            `🚫 <b>Gmail Already Registered</b>\n\n` +
+              `<code>${escapeHtml(email)}</code> is already in use.\n` +
+              `Please send a different Gmail address:`
+          );
+        }
+
+        state.email = email;
+        state.step = "password";
         return sendMessage(
           chatId,
-          `⚠️ <b>Invalid Gmail Address</b>\n\n` +
-            `Please enter a valid address ending with <code>@gmail.com</code> (e.g. <code>yourname@gmail.com</code>):`
+          `✅ Gmail looks good!\n\n` +
+            `🔐 <b>Step 3 of 3 — Set a Password</b>\n` +
+            `Send a strong password (minimum <b>8 characters</b>).\n\n` +
+            `🛡️ <i>Your message will be deleted right away, and your full credentials will appear once for 60 seconds before auto-deleting.</i>`
         );
       }
 
-      const check = await pool.query(
-        "SELECT id FROM users WHERE email = $1",
-        [email]
-      );
-      if (check.rows.length > 0) {
-        return sendMessage(
-          chatId,
-          `🚫 <b>Gmail Already Registered</b>\n\n` +
-            `<code>${escapeHtml(email)}</code> is already in use.\n` +
-            `Please send a different Gmail address:`
+      if (state.step === "password") {
+        deleteMessage(chatId, msg.message_id);
+
+        if (!rawText.trim() || rawText.length < 8 || rawText.length > 200) {
+          return sendMessage(
+            chatId,
+            `⚠️ <b>Password Too Short</b>\n\n` +
+              `Your password must be at least <b>8 characters</b> long. Please send a new password:`
+          );
+        }
+
+        const pwHash = await hashPassword(rawText);
+
+        const inserted = await pool.query(
+          `INSERT INTO users (username, email, password_hash, telegram_id)
+           VALUES ($1, $2, $3, $4)
+           ON CONFLICT DO NOTHING
+           RETURNING id`,
+          [state.username, state.email, pwHash, state.tgId]
         );
-      }
 
-      state.email = email;
-      state.step = "password";
-      return sendMessage(
-        chatId,
-        `✅ Gmail looks good!\n\n` +
-          `🔐 <b>Step 3 of 3 — Set a Password</b>\n` +
-          `Send a strong password (minimum <b>8 characters</b>).\n\n` +
-          `🛡️ <i>For your privacy, your password message will be deleted immediately after you send it.</i>`
-      );
-    }
+        userSteps.delete(chatId);
 
-    // Step 3: Password hash & save
-    if (state.step === "password") {
-      // Security: plain password message turant delete karein
-      deleteMessage(chatId, msg.message_id);
+        if (inserted.rowCount === 0) {
+          const replyMarkup = getLoginMarkup();
+          const linkLine = replyMarkup ? "" : `\n🔗 ${escapeHtml(SITE_URL)}`;
+          return sendMessage(
+            chatId,
+            `ℹ️ <b>Account Already Exists</b>\n\n` +
+              `This Gmail or Telegram account is already registered. You can log in directly.${linkLine}`,
+            replyMarkup ? { reply_markup: replyMarkup } : {}
+          );
+        }
 
-      if (!rawText.trim() || rawText.length < 8 || rawText.length > 200) {
-        return sendMessage(
-          chatId,
-          `⚠️ <b>Password Too Short</b>\n\n` +
-            `Your password must be at least <b>8 characters</b> long. Please send a new password:`
-        );
-      }
-
-      const pwHash = await hashPassword(rawText);
-
-      const inserted = await pool.query(
-        `INSERT INTO users (username, email, password_hash, telegram_id)
-         VALUES ($1, $2, $3, $4)
-         ON CONFLICT DO NOTHING
-         RETURNING id`,
-        [state.username, state.email, pwHash, state.tgId]
-      );
-
-      userSteps.delete(chatId);
-
-      if (inserted.rowCount === 0) {
         const replyMarkup = getLoginMarkup();
         const linkLine = replyMarkup ? "" : `\n🔗 ${escapeHtml(SITE_URL)}`;
+
+        logLine(`TG BOT SIGNUP: id=${inserted.rows[0].id} tgId=${state.tgId}`);
+
+        // 1) Permanent success + login link message
+        await sendMessage(
+          chatId,
+          `🎉 <b>Account Created Successfully!</b>\n\n` +
+            `🍿 You're all set — log in now and enjoy streaming on <b>YouTeraPlay</b>!${linkLine}`,
+          replyMarkup ? { reply_markup: replyMarkup } : {}
+        );
+
+        // 2) Temporary 60-second credentials card (auto-deletes after 60s)
+        await sendTemporaryCredentials(chatId, {
+          heading: "Your Login Credentials (Auto-Deletes in 60s)",
+          username: state.username,
+          email: state.email,
+          password: rawText
+        });
+        return;
+      }
+    }
+
+    // ================= RESET FLOW =================
+    if (state.flow === "reset") {
+      if (state.step === "choose") {
         return sendMessage(
           chatId,
-          `ℹ️ <b>Account Already Exists</b>\n\n` +
-            `This Gmail or Telegram account is already registered. You can log in directly.${linkLine}`,
-          replyMarkup ? { reply_markup: replyMarkup } : {}
+          "👆 Please tap one of the buttons above (<b>Change Email & Password</b> or <b>Change Password Only</b>), or send /cancel."
         );
       }
 
-      const replyMarkup = getLoginMarkup();
-      const linkLine = replyMarkup ? "" : `\n🔗 ${escapeHtml(SITE_URL)}`;
+      if (state.step === "reset_new_email") {
+        const newEmail = text.toLowerCase();
+        if (!GMAIL_REGEX.test(newEmail) || newEmail.length > 254) {
+          return sendMessage(
+            chatId,
+            `⚠️ <b>Invalid Gmail Address</b>\n\n` +
+              `Please enter a valid <code>@gmail.com</code> address:`
+          );
+        }
 
-      logLine(`TG BOT SIGNUP: id=${inserted.rows[0].id} tgId=${state.tgId}`);
-      return sendMessage(
-        chatId,
-        `🎉 <b>Account Created Successfully!</b>\n\n` +
-          `👤 <b>Username:</b> ${escapeHtml(state.username)}\n` +
-          `📧 <b>Gmail:</b> <code>${escapeHtml(state.email)}</code>\n` +
-          `🛡️ <b>Password:</b> <i>Saved securely & removed from chat</i>\n\n` +
-          `🍿 You're all set — log in now and enjoy streaming on <b>YouTeraPlay</b>!${linkLine}`,
-        replyMarkup ? { reply_markup: replyMarkup } : {}
-      );
+        const dup = await pool.query(
+          "SELECT id FROM users WHERE email = $1 AND id <> $2",
+          [newEmail, state.userId]
+        );
+        if (dup.rows.length > 0) {
+          return sendMessage(
+            chatId,
+            `🚫 <b>Gmail Already Registered</b>\n\n` +
+              `<code>${escapeHtml(newEmail)}</code> is already linked to another account. Please send a different Gmail:`
+          );
+        }
+
+        state.newEmail = newEmail;
+        state.step = "reset_new_password";
+        return sendMessage(
+          chatId,
+          `✅ New Gmail set to <code>${escapeHtml(newEmail)}</code>\n\n` +
+            `🔐 <b>Step 2 of 2 — New Password</b>\n` +
+            `Send your new password (minimum <b>8 characters</b>).\n\n` +
+            `🛡️ <i>Your message will be deleted immediately after sending.</i>`
+        );
+      }
+
+      if (state.step === "reset_new_password") {
+        deleteMessage(chatId, msg.message_id);
+
+        if (!rawText.trim() || rawText.length < 8 || rawText.length > 200) {
+          return sendMessage(
+            chatId,
+            `⚠️ <b>Password Too Short</b>\n\n` +
+              `Your password must be at least <b>8 characters</b> long. Please send a new password:`
+          );
+        }
+
+        const pwHash = await hashPassword(rawText);
+        const finalEmail =
+          state.mode === "email_and_pass" && state.newEmail
+            ? state.newEmail
+            : state.email;
+
+        const client = await pool.connect();
+        try {
+          await client.query("BEGIN");
+
+          // Atomically consume the reset token
+          const consumed = await client.query(
+            `UPDATE password_reset_tokens
+             SET used_at = NOW()
+             WHERE token = $1 AND used_at IS NULL AND expires_at > NOW() AND used_by_tg_id = $2
+             RETURNING token`,
+            [state.token, tgId]
+          );
+
+          if (consumed.rowCount === 0) {
+            await client.query("ROLLBACK");
+            userSteps.delete(chatId);
+            return sendMessage(
+              chatId,
+              `⏳ <b>Token Expired or Already Used</b>\n\n` +
+                `Please generate a fresh token from the Login page → Forgot Password.`
+            );
+          }
+
+          if (state.mode === "email_and_pass") {
+            await client.query(
+              `UPDATE users SET email = $1, password_hash = $2 WHERE id = $3 AND telegram_id = $4`,
+              [finalEmail, pwHash, state.userId, tgId]
+            );
+          } else {
+            await client.query(
+              `UPDATE users SET password_hash = $1 WHERE id = $2 AND telegram_id = $3`,
+              [pwHash, state.userId, tgId]
+            );
+          }
+
+          await client.query("COMMIT");
+        } catch (dbErr) {
+          await client.query("ROLLBACK").catch(() => {});
+          if (dbErr && dbErr.code === "23505") {
+            state.step = "reset_new_email";
+            return sendMessage(
+              chatId,
+              `🚫 <b>Gmail Already Registered</b>\n\n` +
+                `That Gmail was just claimed by another account. Please send a different Gmail address:`
+            );
+          }
+          throw dbErr;
+        } finally {
+          client.release();
+        }
+
+        userSteps.delete(chatId);
+        const replyMarkup = getLoginMarkup();
+        const linkLine = replyMarkup ? "" : `\n🔗 ${escapeHtml(SITE_URL)}`;
+
+        logLine(`TG BOT RESET (${state.mode}): id=${state.userId} tgId=${tgId}`);
+
+        await sendMessage(
+          chatId,
+          `✅ <b>Account Updated Successfully!</b>\n\n` +
+            `You can now log in on <b>YouTeraPlay</b> with your updated details.${linkLine}`,
+          replyMarkup ? { reply_markup: replyMarkup } : {}
+        );
+
+        await sendTemporaryCredentials(chatId, {
+          heading: "Your Updated Credentials (Auto-Deletes in 60s)",
+          username: state.username,
+          email: finalEmail,
+          password: rawText
+        });
+        return;
+      }
     }
   } catch (err) {
     logLine(`TG BOT error: ${err.message}`);
     userSteps.delete(chatId);
     return sendMessage(
       chatId,
-      "⚠️ <b>Something went wrong.</b>\n\nPlease send /start to try again."
+      "⚠️ <b>Something went wrong.</b>\n\nPlease try again with /start or a fresh reset token."
     );
   }
 }
 
 async function startPolling() {
   try {
-    await pool.query(
-      "ALTER TABLE users ADD COLUMN IF NOT EXISTS telegram_id BIGINT UNIQUE;"
-    );
+    await pool.query(`
+      ALTER TABLE users ADD COLUMN IF NOT EXISTS telegram_id BIGINT UNIQUE;
+      CREATE TABLE IF NOT EXISTS password_reset_tokens (
+        token TEXT PRIMARY KEY,
+        created_ip TEXT DEFAULT '',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        expires_at TIMESTAMPTZ NOT NULL,
+        used_at TIMESTAMPTZ DEFAULT NULL,
+        used_by_tg_id BIGINT DEFAULT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_pwd_reset_expires ON password_reset_tokens (expires_at);
+    `);
   } catch (err) {
-    logLine(`TG BOT DB column check error: ${err.message}`);
+    logLine(`TG BOT DB check error: ${err.message}`);
   }
 
-  // Purana webhook clear karein aur Telegram Menu commands auto-set karein
   await tgCall("deleteWebhook", { drop_pending_updates: false }).catch(() => {});
   await tgCall("setMyCommands", {
     commands: [
       { command: "start", description: "Create your YouTeraPlay account" },
-      { command: "cancel", description: "Cancel current signup" }
+      { command: "cancel", description: "Cancel current signup or reset" }
     ]
   }).catch(() => {});
 
-  // Stale signup sessions ko har 5 minute clean karein
-  setInterval(() => {
+  // Cleanup stale in-memory states & old expired DB tokens every 5 minutes
+  setInterval(async () => {
     const now = Date.now();
     for (const [chatId, state] of userSteps.entries()) {
       if (now - state.updatedAt > SESSION_TTL_MS) {
         userSteps.delete(chatId);
       }
     }
+    try {
+      await pool.query(
+        "DELETE FROM password_reset_tokens WHERE expires_at < NOW() - INTERVAL '1 hour'"
+      );
+    } catch {}
   }, 5 * 60 * 1000).unref();
 
   let offset = 0;
@@ -317,14 +678,20 @@ async function startPolling() {
     try {
       const data = await tgCall(
         "getUpdates",
-        { offset, timeout: 25, allowed_updates: ["message"] },
+        {
+          offset,
+          timeout: 25,
+          allowed_updates: ["message", "callback_query"]
+        },
         35000
       );
 
       if (data && data.ok && Array.isArray(data.result)) {
         for (const update of data.result) {
           offset = update.update_id + 1;
-          if (update.message) {
+          if (update.callback_query) {
+            await handleCallbackQuery(update.callback_query);
+          } else if (update.message) {
             await handleMessage(update.message);
           }
         }
