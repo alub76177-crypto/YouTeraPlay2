@@ -2,6 +2,7 @@
   const TOKEN_KEY = "ytp_auth_token";
   const USER_KEY = "ytp_auth_user";
   const TG_BOT_URL = "https://t.me/YouTeraPlaySIGNUPbot";
+  const GMAIL_REGEX = /^[a-z0-9._%+-]+@gmail\.com$/;
 
   const authBtn = document.getElementById("headerAuthBtn");
   const avatarWrap = document.getElementById("headerAvatarWrap");
@@ -70,6 +71,25 @@
       .ytp-tg-btn:active {
         transform: translateY(0);
       }
+      .ytp-primary-btn {
+        width: 100%;
+        padding: 12px 16px;
+        border-radius: 12px;
+        border: none;
+        background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%);
+        color: #ffffff;
+        font-weight: 600;
+        font-size: 0.95rem;
+        cursor: pointer;
+        transition: filter 0.15s ease;
+      }
+      .ytp-primary-btn:hover {
+        filter: brightness(1.08);
+      }
+      .ytp-primary-btn:disabled {
+        opacity: 0.65;
+        cursor: not-allowed;
+      }
       .ytp-forgot-row {
         display: flex;
         justify-content: flex-end;
@@ -94,10 +114,41 @@
         flex-direction: column;
         gap: 12px;
       }
+      .ytp-forgot-step {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .ytp-forgot-email-form {
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .ytp-forgot-input {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 12px 14px;
+        border-radius: 10px;
+        border: 1px solid rgba(148, 163, 184, 0.30);
+        background: rgba(148, 163, 184, 0.10);
+        color: inherit;
+        font-size: 0.94rem;
+        outline: none;
+      }
+      .ytp-forgot-input:focus {
+        border-color: #3b82f6;
+      }
       .ytp-forgot-title {
         font-size: 0.98rem;
         font-weight: 600;
         margin: 0;
+      }
+      .ytp-token-meta {
+        font-size: 0.82rem;
+        line-height: 1.45;
+        opacity: 0.82;
+        margin: 0;
+        word-break: break-word;
       }
       .ytp-token-card {
         border: 1px solid rgba(148, 163, 184, 0.28);
@@ -116,8 +167,8 @@
         user-select: all;
         padding: 10px;
         border-radius: 8px;
-        background: rgba(15, 23, 42, 0.35);
-        border: 1px dashed rgba(148, 163, 184, 0.35);
+        background: rgba(148, 163, 184, 0.12);
+        border: 1px dashed rgba(148, 163, 184, 0.38);
         text-align: center;
       }
       .ytp-token-actions {
@@ -148,6 +199,10 @@
       }
       .ytp-copy-btn:hover {
         background: rgba(59, 130, 246, 0.24);
+      }
+      .ytp-copy-btn:disabled {
+        opacity: 0.55;
+        cursor: not-allowed;
       }
       .ytp-reset-steps {
         margin: 0;
@@ -202,6 +257,7 @@
 
   let forgotPanel = null;
   let activeResetToken = null;
+  let activeResetEmail = "";
   let activeResetExpiresAt = 0;
   let resetTimerId = null;
 
@@ -217,6 +273,26 @@
     const min = String(Math.floor(totalSec / 60)).padStart(2, "0");
     const sec = String(totalSec % 60).padStart(2, "0");
     return `${min}:${sec}`;
+  }
+
+  function showForgotStep(step) {
+    const emailStep = document.getElementById("forgotEmailStep");
+    const tokenStep = document.getElementById("forgotTokenStep");
+    if (emailStep) emailStep.style.display = step === "token" ? "none" : "flex";
+    if (tokenStep) tokenStep.style.display = step === "token" ? "flex" : "none";
+  }
+
+  function renderTokenCard(token, email, expiresAt) {
+    const tokenEl = document.getElementById("resetTokenValue");
+    const metaEl = document.getElementById("forgotTokenEmailLabel");
+    if (tokenEl) tokenEl.textContent = token;
+    if (metaEl) metaEl.textContent = email ? `Token generated for ${email}` : "";
+    activeResetToken = token;
+    activeResetEmail = email || activeResetEmail;
+    activeResetExpiresAt = expiresAt;
+    stopResetTimer();
+    updateResetTimerUI();
+    resetTimerId = setInterval(updateResetTimerUI, 1000);
   }
 
   function setupTelegramAuthUI() {
@@ -257,38 +333,78 @@
       document.getElementById("forgotPasswordBtn").addEventListener("click", openForgotPanel);
     }
 
-    // 3. Create Forgot Password panel inside the modal card
+    // 3. Create Forgot Password panel (Step 1: Gmail check, Step 2: Token card)
     const modalCard = modal ? modal.querySelector(".auth-modal-card") : null;
     if (modalCard && !document.getElementById("forgotPasswordPanel")) {
       forgotPanel = document.createElement("div");
       forgotPanel.id = "forgotPasswordPanel";
       forgotPanel.className = "ytp-forgot-panel";
       forgotPanel.innerHTML = `
-        <p class="ytp-forgot-title">Reset Account via Telegram</p>
-        <div class="ytp-token-card">
-          <div class="ytp-token-value" id="resetTokenValue">Generating 32-character token...</div>
-          <div class="ytp-token-actions">
-            <span class="ytp-token-timer" id="resetTokenTimer">Valid for 15:00</span>
-            <div style="display:flex;gap:6px;">
-              <button type="button" class="ytp-copy-btn" id="copyResetTokenBtn" disabled>Copy Token</button>
-              <button type="button" class="ytp-copy-btn" id="regenResetTokenBtn" style="display:none;">New Token</button>
+        <div id="forgotEmailStep" class="ytp-forgot-step">
+          <p class="ytp-forgot-title">Reset Account via Telegram</p>
+          <p class="ytp-token-meta">Enter your registered Gmail address to get a 15-minute reset token.</p>
+          <form id="forgotEmailForm" class="ytp-forgot-email-form" novalidate>
+            <input type="email" id="forgotEmailInput" class="ytp-forgot-input" placeholder="Enter registered @gmail.com" autocomplete="email" required>
+            <button type="submit" class="ytp-primary-btn" id="forgotEmailSubmitBtn">Get Reset Token</button>
+          </form>
+          <button type="button" class="ytp-back-btn" id="backFromForgotEmailBtn">← Back to Login</button>
+        </div>
+
+        <div id="forgotTokenStep" class="ytp-forgot-step" style="display:none;">
+          <p class="ytp-forgot-title">Reset Token Ready</p>
+          <p class="ytp-token-meta" id="forgotTokenEmailLabel"></p>
+          <div class="ytp-token-card">
+            <div class="ytp-token-value" id="resetTokenValue"></div>
+            <div class="ytp-token-actions">
+              <span class="ytp-token-timer" id="resetTokenTimer">Valid for 15:00</span>
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="ytp-copy-btn" id="copyResetTokenBtn">Copy Token</button>
+                <button type="button" class="ytp-copy-btn" id="regenResetTokenBtn" style="display:none;">New Token</button>
+              </div>
             </div>
           </div>
+          <ol class="ytp-reset-steps">
+            <li>Copy your 32-character token above (valid for 15 minutes).</li>
+            <li>Open the Telegram Bot and paste the token to change your Password or Gmail.</li>
+          </ol>
+          <a href="${TG_BOT_URL}" target="_blank" rel="noopener noreferrer" class="ytp-tg-btn" id="tgForgotBtn">
+            ${TG_ICON_SVG}
+            <span>Change Password via Telegram</span>
+          </a>
+          <button type="button" class="ytp-link-btn" id="changeForgotEmailBtn">Use a different Gmail</button>
+          <button type="button" class="ytp-back-btn" id="backFromForgotBtn">← Back to Login</button>
         </div>
-        <ol class="ytp-reset-steps">
-          <li>Copy your 32-character token above (valid for 15 minutes).</li>
-          <li>Open the Telegram Bot and paste the token to change your Password or Gmail.</li>
-        </ol>
-        <a href="${TG_BOT_URL}" target="_blank" rel="noopener noreferrer" class="ytp-tg-btn" id="tgForgotBtn">
-          ${TG_ICON_SVG}
-          <span>Change Password via Telegram</span>
-        </a>
-        <button type="button" class="ytp-back-btn" id="backFromForgotBtn">← Back to Login</button>
       `;
       modalCard.appendChild(forgotPanel);
 
+      document.getElementById("forgotEmailForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const input = document.getElementById("forgotEmailInput");
+        const email = input ? input.value.trim().toLowerCase() : "";
+        await requestResetToken(email);
+      });
+
+      document.getElementById("forgotEmailInput").addEventListener("input", () => setError(""));
+      document.getElementById("backFromForgotEmailBtn").addEventListener("click", () => switchTab("login"));
       document.getElementById("backFromForgotBtn").addEventListener("click", () => switchTab("login"));
-      document.getElementById("regenResetTokenBtn").addEventListener("click", () => requestResetToken(true));
+
+      document.getElementById("changeForgotEmailBtn").addEventListener("click", () => {
+        setError("");
+        stopResetTimer();
+        activeResetToken = null;
+        activeResetExpiresAt = 0;
+        showForgotStep("email");
+        const input = document.getElementById("forgotEmailInput");
+        if (input) input.focus();
+      });
+
+      document.getElementById("regenResetTokenBtn").addEventListener("click", () => {
+        if (activeResetEmail) {
+          requestResetToken(activeResetEmail);
+        } else {
+          showForgotStep("email");
+        }
+      });
 
       document.getElementById("copyResetTokenBtn").addEventListener("click", async () => {
         if (!activeResetToken) return;
@@ -328,35 +444,28 @@
     }
   }
 
-  async function requestResetToken(forceNew = false) {
-    const tokenEl = document.getElementById("resetTokenValue");
-    const copyBtn = document.getElementById("copyResetTokenBtn");
-    const regenBtn = document.getElementById("regenResetTokenBtn");
-    const timerEl = document.getElementById("resetTokenTimer");
+  async function requestResetToken(email) {
+    setError("");
+    const cleanEmail = String(email || "").trim().toLowerCase();
 
-    // Reuse valid unexpired token if user didn't ask for a new one
-    if (!forceNew && activeResetToken && activeResetExpiresAt - Date.now() > 15000) {
-      if (tokenEl) tokenEl.textContent = activeResetToken;
-      stopResetTimer();
-      updateResetTimerUI();
-      resetTimerId = setInterval(updateResetTimerUI, 1000);
+    if (!cleanEmail || !GMAIL_REGEX.test(cleanEmail)) {
+      setError("Invalid Gmail address. Please enter a valid @gmail.com address.");
       return;
     }
 
-    setError("");
-    stopResetTimer();
-    if (tokenEl) tokenEl.textContent = "Generating 32-character token...";
-    if (copyBtn) copyBtn.disabled = true;
-    if (regenBtn) regenBtn.style.display = "none";
-    if (timerEl) {
-      timerEl.textContent = "Please wait...";
-      timerEl.classList.remove("is-expired");
+    const submitBtn = document.getElementById("forgotEmailSubmitBtn");
+    const regenBtn = document.getElementById("regenResetTokenBtn");
+    if (submitBtn) {
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Checking Gmail...";
     }
+    if (regenBtn) regenBtn.disabled = true;
 
     try {
       const r = await fetch("/api/auth/forgot-token", {
         method: "POST",
-        headers: { "Content-Type": "application/json" }
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: cleanEmail })
       });
       const rawText = await r.text();
       let data = {};
@@ -367,24 +476,28 @@
       }
 
       if (!r.ok || !data.ok || !data.token) {
-        setError(data.error || "Could not generate reset token.");
-        if (tokenEl) tokenEl.textContent = "Failed to generate token";
-        if (regenBtn) regenBtn.style.display = "inline-block";
+        stopResetTimer();
+        activeResetToken = null;
+        activeResetExpiresAt = 0;
+        showForgotStep("email");
+        setError(data.error || "Invalid Gmail. No account found.");
         return;
       }
 
-      activeResetToken = data.token;
-      activeResetExpiresAt = data.expires_at
+      const expMs = data.expires_at
         ? new Date(data.expires_at).getTime()
         : Date.now() + 15 * 60 * 1000;
 
-      if (tokenEl) tokenEl.textContent = activeResetToken;
-      updateResetTimerUI();
-      resetTimerId = setInterval(updateResetTimerUI, 1000);
+      renderTokenCard(data.token, data.email || cleanEmail, expMs);
+      showForgotStep("token");
     } catch {
       setError("Network error. Please try again.");
-      if (tokenEl) tokenEl.textContent = "Network error";
-      if (regenBtn) regenBtn.style.display = "inline-block";
+    } finally {
+      if (submitBtn) {
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Get Reset Token";
+      }
+      if (regenBtn) regenBtn.disabled = false;
     }
   }
 
@@ -395,7 +508,23 @@
     if (loginForm) loginForm.style.display = "none";
     if (signupForm) signupForm.style.display = "none";
     if (forgotPanel) forgotPanel.style.display = "flex";
-    requestResetToken(false);
+
+    if (activeResetToken && activeResetExpiresAt - Date.now() > 15000) {
+      renderTokenCard(activeResetToken, activeResetEmail, activeResetExpiresAt);
+      showForgotStep("token");
+      return;
+    }
+
+    stopResetTimer();
+    showForgotStep("email");
+
+    const emailInput = document.getElementById("forgotEmailInput");
+    const loginEmail = document.getElementById("loginEmail");
+    if (emailInput && !emailInput.value.trim() && loginEmail && loginEmail.value.trim()) {
+      const candidate = loginEmail.value.trim().toLowerCase();
+      if (GMAIL_REGEX.test(candidate)) emailInput.value = candidate;
+    }
+    if (emailInput) setTimeout(() => emailInput.focus(), 50);
   }
 
   function setError(msg) {
@@ -562,10 +691,8 @@
     }
   }
 
-  // Initialize new Telegram Signup & Forgot Password UI
   setupTelegramAuthUI();
 
-  // Initial render from storage + background session check
   renderAuthState(getSavedUser());
   const savedToken = localStorage.getItem(TOKEN_KEY);
   if (savedToken) {
