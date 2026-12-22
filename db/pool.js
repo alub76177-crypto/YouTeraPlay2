@@ -81,7 +81,6 @@ async function initDb() {
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_videos_surl_exp ON videos (surl, expires_at);`);
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_videos_token ON videos (token);`);
 
-  // Queries mein use hota hai par pehle kahin create nahi hota tha
   await pool.query(`ALTER TABLE thumbnails ADD COLUMN IF NOT EXISTS last_viewed_at TIMESTAMPTZ;`);
 
   await pool.query(`
@@ -102,13 +101,20 @@ async function initDb() {
   await pool.query(`
     CREATE TABLE IF NOT EXISTS password_reset_tokens (
       token TEXT PRIMARY KEY,
+      user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+      email TEXT,
       created_ip TEXT DEFAULT '',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       expires_at TIMESTAMPTZ NOT NULL,
       used_at TIMESTAMPTZ DEFAULT NULL,
       used_by_tg_id BIGINT DEFAULT NULL
     );
+    ALTER TABLE password_reset_tokens
+      ADD COLUMN IF NOT EXISTS user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
+      ADD COLUMN IF NOT EXISTS email TEXT;
     CREATE INDEX IF NOT EXISTS idx_pwd_reset_expires ON password_reset_tokens (expires_at);
+    CREATE INDEX IF NOT EXISTS idx_pwd_reset_user ON password_reset_tokens (user_id);
+    DELETE FROM password_reset_tokens WHERE user_id IS NULL;
   `);
 }
 
