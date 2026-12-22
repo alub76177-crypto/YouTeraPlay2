@@ -1,6 +1,7 @@
 (function () {
   const TOKEN_KEY = "ytp_auth_token";
   const USER_KEY = "ytp_auth_user";
+  const TG_BOT_URL = "https://t.me/YouTeraPlaySIGNUPbot";
 
   const authBtn = document.getElementById("headerAuthBtn");
   const avatarWrap = document.getElementById("headerAvatarWrap");
@@ -19,7 +20,386 @@
   const signupForm = document.getElementById("signupForm");
   const authError = document.getElementById("authErrorBox");
 
+  const TG_ICON_SVG = `
+    <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true" style="flex-shrink:0;">
+      <path d="M11.944 0A12 12 0 0 0 0 12a12 12 0 0 0 12 12 12 12 0 0 0 12-12A12 12 0 0 0 12 0a12 12 0 0 0-.056 0zm4.962 7.224c.1-.002.321.023.465.14a.506.506 0 0 1 .171.325c.016.093.036.306.02.472-.18 1.898-.962 6.502-1.36 8.627-.168.9-.499 1.201-.82 1.23-.696.065-1.225-.46-1.9-.902-1.056-.693-1.653-1.124-2.678-1.8-1.185-.78-.417-1.21.258-1.91.177-.184 3.247-2.977 3.307-3.23.007-.032.014-.15-.056-.212s-.174-.041-.249-.024c-.106.024-1.793 1.14-5.061 3.345-.48.33-.913.49-1.302.48-.428-.008-1.252-.241-1.865-.44-.752-.245-1.349-.374-1.297-.789.027-.216.325-.437.893-.663 3.498-1.524 5.83-2.529 6.998-3.014 3.332-1.386 4.025-1.627 4.476-1.635z"/>
+    </svg>
+  `;
+
+  function ensureTelegramAuthStyles() {
+    if (document.getElementById("ytpTgAuthStyle")) return;
+    const st = document.createElement("style");
+    st.id = "ytpTgAuthStyle";
+    st.textContent = `
+      .ytp-tg-box {
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+        text-align: center;
+        padding: 4px 0 2px;
+      }
+      .ytp-tg-desc {
+        font-size: 0.88rem;
+        line-height: 1.5;
+        opacity: 0.82;
+        margin: 0;
+      }
+      .ytp-tg-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 10px;
+        width: 100%;
+        padding: 12px 16px;
+        border-radius: 12px;
+        border: none;
+        background: linear-gradient(135deg, #2AABEE 0%, #229ED9 100%);
+        color: #ffffff !important;
+        font-weight: 600;
+        font-size: 0.96rem;
+        text-decoration: none;
+        cursor: pointer;
+        box-shadow: 0 6px 18px rgba(34, 158, 217, 0.30);
+        transition: transform 0.15s ease, filter 0.15s ease;
+        box-sizing: border-box;
+      }
+      .ytp-tg-btn:hover {
+        filter: brightness(1.06);
+        transform: translateY(-1px);
+      }
+      .ytp-tg-btn:active {
+        transform: translateY(0);
+      }
+      .ytp-forgot-row {
+        display: flex;
+        justify-content: flex-end;
+        margin-top: -4px;
+        margin-bottom: 2px;
+      }
+      .ytp-link-btn {
+        background: none;
+        border: none;
+        padding: 4px 2px;
+        color: #3b82f6;
+        font-size: 0.84rem;
+        font-weight: 500;
+        cursor: pointer;
+        text-decoration: none;
+      }
+      .ytp-link-btn:hover {
+        text-decoration: underline;
+      }
+      .ytp-forgot-panel {
+        display: none;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .ytp-forgot-title {
+        font-size: 0.98rem;
+        font-weight: 600;
+        margin: 0;
+      }
+      .ytp-token-card {
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        background: rgba(148, 163, 184, 0.08);
+        border-radius: 12px;
+        padding: 12px;
+        display: flex;
+        flex-direction: column;
+        gap: 10px;
+      }
+      .ytp-token-value {
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 0.86rem;
+        letter-spacing: 0.4px;
+        word-break: break-all;
+        user-select: all;
+        padding: 10px;
+        border-radius: 8px;
+        background: rgba(15, 23, 42, 0.35);
+        border: 1px dashed rgba(148, 163, 184, 0.35);
+        text-align: center;
+      }
+      .ytp-token-actions {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        flex-wrap: wrap;
+      }
+      .ytp-token-timer {
+        font-size: 0.8rem;
+        opacity: 0.82;
+        font-weight: 500;
+      }
+      .ytp-token-timer.is-expired {
+        color: #ef4444;
+        opacity: 1;
+      }
+      .ytp-copy-btn {
+        border: 1px solid rgba(59, 130, 246, 0.5);
+        background: rgba(59, 130, 246, 0.14);
+        color: #60a5fa;
+        font-size: 0.82rem;
+        font-weight: 600;
+        padding: 6px 12px;
+        border-radius: 8px;
+        cursor: pointer;
+      }
+      .ytp-copy-btn:hover {
+        background: rgba(59, 130, 246, 0.24);
+      }
+      .ytp-reset-steps {
+        margin: 0;
+        padding-left: 18px;
+        font-size: 0.83rem;
+        line-height: 1.5;
+        opacity: 0.82;
+        text-align: left;
+      }
+      .ytp-back-btn {
+        background: none;
+        border: 1px solid rgba(148, 163, 184, 0.28);
+        color: inherit;
+        border-radius: 10px;
+        padding: 9px 12px;
+        font-size: 0.86rem;
+        font-weight: 500;
+        cursor: pointer;
+        width: 100%;
+        opacity: 0.88;
+      }
+      .ytp-back-btn:hover {
+        opacity: 1;
+        background: rgba(148, 163, 184, 0.08);
+      }
+    `;
+    document.head.appendChild(st);
+  }
+
+  function copyToClipboard(text) {
+    if (navigator.clipboard && window.isSecureContext) {
+      return navigator.clipboard.writeText(text);
+    }
+    return new Promise((resolve, reject) => {
+      try {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.style.position = "fixed";
+        ta.style.left = "-9999px";
+        document.body.appendChild(ta);
+        ta.focus();
+        ta.select();
+        const ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        if (ok) resolve();
+        else reject(new Error("copy failed"));
+      } catch (err) {
+        reject(err);
+      }
+    });
+  }
+
+  let forgotPanel = null;
+  let activeResetToken = null;
+  let activeResetExpiresAt = 0;
+  let resetTimerId = null;
+
+  function stopResetTimer() {
+    if (resetTimerId) {
+      clearInterval(resetTimerId);
+      resetTimerId = null;
+    }
+  }
+
+  function formatCountdown(ms) {
+    const totalSec = Math.max(0, Math.floor(ms / 1000));
+    const min = String(Math.floor(totalSec / 60)).padStart(2, "0");
+    const sec = String(totalSec % 60).padStart(2, "0");
+    return `${min}:${sec}`;
+  }
+
+  function setupTelegramAuthUI() {
+    ensureTelegramAuthStyles();
+
+    // 1. Replace Sign Up form inputs with Telegram button
+    if (signupForm) {
+      signupForm.innerHTML = `
+        <div class="ytp-tg-box">
+          <p class="ytp-tg-desc">
+            Create your <strong>YouTeraPlay</strong> account instantly using our official Telegram Bot, then return here to log in with your Gmail &amp; password.
+          </p>
+          <a href="${TG_BOT_URL}" target="_blank" rel="noopener noreferrer" class="ytp-tg-btn" id="tgSignupBtn">
+            ${TG_ICON_SVG}
+            <span>Login via Telegram</span>
+          </a>
+          <button type="button" class="ytp-link-btn" id="goBackToLoginLink">
+            Already created an account? Go to Login
+          </button>
+        </div>
+      `;
+      signupForm.addEventListener("submit", (e) => e.preventDefault());
+      const backLink = document.getElementById("goBackToLoginLink");
+      if (backLink) backLink.addEventListener("click", () => switchTab("login"));
+    }
+
+    // 2. Add "Forgot password?" button inside Login form
+    if (loginForm && !document.getElementById("forgotPasswordBtn")) {
+      const loginSubmitBtn = document.getElementById("loginSubmitBtn");
+      const forgotRow = document.createElement("div");
+      forgotRow.className = "ytp-forgot-row";
+      forgotRow.innerHTML = `<button type="button" class="ytp-link-btn" id="forgotPasswordBtn">Forgot password?</button>`;
+      if (loginSubmitBtn) {
+        loginForm.insertBefore(forgotRow, loginSubmitBtn);
+      } else {
+        loginForm.appendChild(forgotRow);
+      }
+      document.getElementById("forgotPasswordBtn").addEventListener("click", openForgotPanel);
+    }
+
+    // 3. Create Forgot Password panel inside the modal card
+    const modalCard = modal ? modal.querySelector(".auth-modal-card") : null;
+    if (modalCard && !document.getElementById("forgotPasswordPanel")) {
+      forgotPanel = document.createElement("div");
+      forgotPanel.id = "forgotPasswordPanel";
+      forgotPanel.className = "ytp-forgot-panel";
+      forgotPanel.innerHTML = `
+        <p class="ytp-forgot-title">Reset Account via Telegram</p>
+        <div class="ytp-token-card">
+          <div class="ytp-token-value" id="resetTokenValue">Generating 32-character token...</div>
+          <div class="ytp-token-actions">
+            <span class="ytp-token-timer" id="resetTokenTimer">Valid for 15:00</span>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="ytp-copy-btn" id="copyResetTokenBtn" disabled>Copy Token</button>
+              <button type="button" class="ytp-copy-btn" id="regenResetTokenBtn" style="display:none;">New Token</button>
+            </div>
+          </div>
+        </div>
+        <ol class="ytp-reset-steps">
+          <li>Copy your 32-character token above (valid for 15 minutes).</li>
+          <li>Open the Telegram Bot and paste the token to change your Password or Gmail.</li>
+        </ol>
+        <a href="${TG_BOT_URL}" target="_blank" rel="noopener noreferrer" class="ytp-tg-btn" id="tgForgotBtn">
+          ${TG_ICON_SVG}
+          <span>Change Password via Telegram</span>
+        </a>
+        <button type="button" class="ytp-back-btn" id="backFromForgotBtn">← Back to Login</button>
+      `;
+      modalCard.appendChild(forgotPanel);
+
+      document.getElementById("backFromForgotBtn").addEventListener("click", () => switchTab("login"));
+      document.getElementById("regenResetTokenBtn").addEventListener("click", () => requestResetToken(true));
+
+      document.getElementById("copyResetTokenBtn").addEventListener("click", async () => {
+        if (!activeResetToken) return;
+        const btn = document.getElementById("copyResetTokenBtn");
+        try {
+          await copyToClipboard(activeResetToken);
+          btn.textContent = "Copied!";
+          setTimeout(() => {
+            btn.textContent = "Copy Token";
+          }, 1800);
+        } catch {
+          setError("Please select and copy the token manually.");
+        }
+      });
+    }
+  }
+
+  function updateResetTimerUI() {
+    const timerEl = document.getElementById("resetTokenTimer");
+    const copyBtn = document.getElementById("copyResetTokenBtn");
+    const regenBtn = document.getElementById("regenResetTokenBtn");
+    if (!timerEl) return;
+
+    const remaining = activeResetExpiresAt - Date.now();
+    if (remaining <= 0) {
+      stopResetTimer();
+      activeResetToken = null;
+      timerEl.textContent = "Token expired";
+      timerEl.classList.add("is-expired");
+      if (copyBtn) copyBtn.disabled = true;
+      if (regenBtn) regenBtn.style.display = "inline-block";
+    } else {
+      timerEl.textContent = "Valid for " + formatCountdown(remaining);
+      timerEl.classList.remove("is-expired");
+      if (copyBtn) copyBtn.disabled = false;
+      if (regenBtn) regenBtn.style.display = "none";
+    }
+  }
+
+  async function requestResetToken(forceNew = false) {
+    const tokenEl = document.getElementById("resetTokenValue");
+    const copyBtn = document.getElementById("copyResetTokenBtn");
+    const regenBtn = document.getElementById("regenResetTokenBtn");
+    const timerEl = document.getElementById("resetTokenTimer");
+
+    // Reuse valid unexpired token if user didn't ask for a new one
+    if (!forceNew && activeResetToken && activeResetExpiresAt - Date.now() > 15000) {
+      if (tokenEl) tokenEl.textContent = activeResetToken;
+      stopResetTimer();
+      updateResetTimerUI();
+      resetTimerId = setInterval(updateResetTimerUI, 1000);
+      return;
+    }
+
+    setError("");
+    stopResetTimer();
+    if (tokenEl) tokenEl.textContent = "Generating 32-character token...";
+    if (copyBtn) copyBtn.disabled = true;
+    if (regenBtn) regenBtn.style.display = "none";
+    if (timerEl) {
+      timerEl.textContent = "Please wait...";
+      timerEl.classList.remove("is-expired");
+    }
+
+    try {
+      const r = await fetch("/api/auth/forgot-token", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" }
+      });
+      const rawText = await r.text();
+      let data = {};
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        data = { error: "Server error (" + r.status + ")" };
+      }
+
+      if (!r.ok || !data.ok || !data.token) {
+        setError(data.error || "Could not generate reset token.");
+        if (tokenEl) tokenEl.textContent = "Failed to generate token";
+        if (regenBtn) regenBtn.style.display = "inline-block";
+        return;
+      }
+
+      activeResetToken = data.token;
+      activeResetExpiresAt = data.expires_at
+        ? new Date(data.expires_at).getTime()
+        : Date.now() + 15 * 60 * 1000;
+
+      if (tokenEl) tokenEl.textContent = activeResetToken;
+      updateResetTimerUI();
+      resetTimerId = setInterval(updateResetTimerUI, 1000);
+    } catch {
+      setError("Network error. Please try again.");
+      if (tokenEl) tokenEl.textContent = "Network error";
+      if (regenBtn) regenBtn.style.display = "inline-block";
+    }
+  }
+
+  function openForgotPanel() {
+    setError("");
+    if (tabLogin) tabLogin.classList.add("active");
+    if (tabSignup) tabSignup.classList.remove("active");
+    if (loginForm) loginForm.style.display = "none";
+    if (signupForm) signupForm.style.display = "none";
+    if (forgotPanel) forgotPanel.style.display = "flex";
+    requestResetToken(false);
+  }
+
   function setError(msg) {
+    if (!authError) return;
     if (!msg) {
       authError.style.display = "none";
       authError.textContent = "";
@@ -31,26 +411,30 @@
 
   function switchTab(mode) {
     setError("");
+    stopResetTimer();
+    if (forgotPanel) forgotPanel.style.display = "none";
+
     if (mode === "signup") {
-      tabSignup.classList.add("active");
-      tabLogin.classList.remove("active");
-      signupForm.style.display = "flex";
-      loginForm.style.display = "none";
+      if (tabSignup) tabSignup.classList.add("active");
+      if (tabLogin) tabLogin.classList.remove("active");
+      if (signupForm) signupForm.style.display = "flex";
+      if (loginForm) loginForm.style.display = "none";
     } else {
-      tabLogin.classList.add("active");
-      tabSignup.classList.remove("active");
-      loginForm.style.display = "flex";
-      signupForm.style.display = "none";
+      if (tabLogin) tabLogin.classList.add("active");
+      if (tabSignup) tabSignup.classList.remove("active");
+      if (loginForm) loginForm.style.display = "flex";
+      if (signupForm) signupForm.style.display = "none";
     }
   }
 
   function openModal(mode = "login") {
     switchTab(mode);
-    modal.classList.add("open");
+    if (modal) modal.classList.add("open");
   }
 
   function closeModal() {
-    modal.classList.remove("open");
+    stopResetTimer();
+    if (modal) modal.classList.remove("open");
     setError("");
   }
 
@@ -150,20 +534,22 @@
 
   function renderAuthState(user) {
     if (user && user.username) {
-      authBtn.style.display = "none";
-      avatarWrap.style.display = "inline-flex";
+      if (authBtn) authBtn.style.display = "none";
+      if (avatarWrap) avatarWrap.style.display = "inline-flex";
       const firstChar = String(user.username).trim().charAt(0).toUpperCase() || "U";
-      avatarLetter.textContent = firstChar;
-      menuUsername.textContent = user.username;
-      menuEmail.textContent = user.email || "";
+      if (avatarLetter) avatarLetter.textContent = firstChar;
+      if (menuUsername) menuUsername.textContent = user.username;
+      if (menuEmail) menuEmail.textContent = user.email || "";
       syncGlobalPremiumRing(user.premium_until || null);
     } else {
-      avatarWrap.style.display = "none";
-      avatarMenu.classList.remove("open");
-      authBtn.style.display = "inline-flex";
+      if (avatarWrap) avatarWrap.style.display = "none";
+      if (avatarMenu) avatarMenu.classList.remove("open");
+      if (authBtn) authBtn.style.display = "inline-flex";
       syncGlobalPremiumRing(null);
     }
-    if (window.YTPQuota && typeof window.YTPQuota.refreshStatus === "function") window.YTPQuota.refreshStatus();
+    if (window.YTPQuota && typeof window.YTPQuota.refreshStatus === "function") {
+      window.YTPQuota.refreshStatus();
+    }
     window.dispatchEvent(new CustomEvent("ytp:auth-change", { detail: { user: user || null } }));
   }
 
@@ -175,6 +561,9 @@
       return null;
     }
   }
+
+  // Initialize new Telegram Signup & Forgot Password UI
+  setupTelegramAuthUI();
 
   // Initial render from storage + background session check
   renderAuthState(getSavedUser());
@@ -197,97 +586,76 @@
       .catch(() => {});
   }
 
-  authBtn.addEventListener("click", () => openModal("login"));
-  modalClose.addEventListener("click", closeModal);
-  modal.addEventListener("click", (e) => {
-    if (e.target === modal) closeModal();
-  });
+  if (authBtn) authBtn.addEventListener("click", () => openModal("login"));
+  if (modalClose) modalClose.addEventListener("click", closeModal);
+  if (modal) {
+    modal.addEventListener("click", (e) => {
+      if (e.target === modal) closeModal();
+    });
+  }
 
-  tabLogin.addEventListener("click", () => switchTab("login"));
-  tabSignup.addEventListener("click", () => switchTab("signup"));
+  if (tabLogin) tabLogin.addEventListener("click", () => switchTab("login"));
+  if (tabSignup) tabSignup.addEventListener("click", () => switchTab("signup"));
 
-  avatarBtn.addEventListener("click", (e) => {
-    e.stopPropagation();
-    avatarMenu.classList.toggle("open");
-  });
+  if (avatarBtn && avatarMenu) {
+    avatarBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      avatarMenu.classList.toggle("open");
+    });
+  }
 
   document.addEventListener("click", (e) => {
-    if (!avatarWrap.contains(e.target)) {
+    if (avatarWrap && avatarMenu && !avatarWrap.contains(e.target)) {
       avatarMenu.classList.remove("open");
     }
   });
 
-  logoutBtn.addEventListener("click", () => {
-    localStorage.removeItem(TOKEN_KEY);
-    localStorage.removeItem(USER_KEY);
-    renderAuthState(null);
-  });
+  if (logoutBtn) {
+    logoutBtn.addEventListener("click", () => {
+      localStorage.removeItem(TOKEN_KEY);
+      localStorage.removeItem(USER_KEY);
+      renderAuthState(null);
+    });
+  }
 
-  loginForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    setError("");
-    const email = document.getElementById("loginEmail").value.trim();
-    const password = document.getElementById("loginPassword").value;
-    const submitBtn = document.getElementById("loginSubmitBtn");
-    submitBtn.disabled = true;
-    submitBtn.textContent = "Logging in...";
+  if (loginForm) {
+    loginForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      setError("");
+      const email = document.getElementById("loginEmail").value.trim();
+      const password = document.getElementById("loginPassword").value;
+      const submitBtn = document.getElementById("loginSubmitBtn");
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Logging in...";
 
-    try {
-      const r = await fetch("/api/auth/login", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email, password })
-      });
-      const rawText = await r.text(); let data = {}; try { data = JSON.parse(rawText); } catch { data = { error: "Server error (" + r.status + ")" }; }
-      if (!r.ok || !data.ok) {
-        setError(data.error || "Invalid login credentials");
-      } else {
-        localStorage.setItem(TOKEN_KEY, data.token);
-        localStorage.setItem(USER_KEY, JSON.stringify(data.user));
-        renderAuthState(data.user);
-        loginForm.reset();
-        closeModal();
+      try {
+        const r = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email, password })
+        });
+        const rawText = await r.text();
+        let data = {};
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          data = { error: "Server error (" + r.status + ")" };
+        }
+        if (!r.ok || !data.ok) {
+          setError(data.error || "Invalid login credentials");
+        } else {
+          localStorage.setItem(TOKEN_KEY, data.token);
+          localStorage.setItem(USER_KEY, JSON.stringify(data.user));
+          renderAuthState(data.user);
+          loginForm.reset();
+          closeModal();
+        }
+      } catch {
+        setError("Network error. Please try again.");
+      } finally {
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Login";
       }
-    } catch {
-      setError("Network error. Please try again.");
-    } finally {
-      submitBtn.disabled = false;
-      submitBtn.textContent = "Login";
-    }
-  });
-
-  signupForm.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    setError("");
-    const username = document.getElementById("signupUsername").value.trim();
-    const email = document.getElementById("signupEmail").value.trim();
-    const password = document.getElementById("signupPassword").value;
-    const confirm_password = document.getElementById("signupConfirmPassword").value;
-    const submitBtn = document.getElementById("signupSubmitBtn");
-    submitBtn.disabled = true;
-    submitBtn.textContent = "Creating account...";
-
-    try {
-      const r = await fetch("/api/auth/signup", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username, email, password, confirm_password })
-      });
-      const rawText = await r.text(); let data = {}; try { data = JSON.parse(rawText); } catch { data = { error: "Server error (" + r.status + ")" }; }
-      if (!r.ok || !data.ok) {
-        setError(data.error || "Unable to sign up");
-      } else {
-        localStorage.setItem(TOKEN_KEY, data.token);
-        localStorage.setItem(USER_KEY, JSON.stringify(data.user));
-        renderAuthState(data.user);
-        signupForm.reset();
-        closeModal();
-      }
-    } catch {
-      setError("Network error. Please try again.");
-    } finally {
-      submitBtn.disabled = false;
-      submitBtn.textContent = "Create Account";
-    }
-  });
+    });
+  }
 })();
