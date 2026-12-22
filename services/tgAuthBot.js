@@ -7,7 +7,7 @@ const SITE_URL = (process.env.PUBLIC_BASE || "http://localhost:8000").trim();
 const API_BASE = token ? `https://api.telegram.org/bot${token}` : "";
 
 const SESSION_TTL_MS = 15 * 60 * 1000; // 15 minutes
-const CREDENTIALS_AUTO_DELETE_SECONDS = 60; // sirf yahan badlo, message text khud update hoga
+const CREDENTIALS_AUTO_DELETE_SECONDS = 15; // sirf yahan badlo, message text khud update hoga
 const CREDENTIALS_AUTO_DELETE_MS = CREDENTIALS_AUTO_DELETE_SECONDS * 1000;
 const DELETE_SWEEP_MS = 5000; // pending deletes har 5s check
 const GMAIL_REGEX = /^[a-z0-9._%+-]+@gmail\.com$/;
