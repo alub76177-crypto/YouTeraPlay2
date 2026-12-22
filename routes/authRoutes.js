@@ -10,13 +10,6 @@ const router = express.Router();
 const scryptAsync = (pw, salt, len) =>
   new Promise((resolve, reject) => crypto.scrypt(pw, salt, len, (e, k) => (e ? reject(e) : resolve(k))));
 
-// async scrypt: server ka event loop block nahi hota
-async function hashPassword(password) {
-  const salt = crypto.randomBytes(16).toString("hex");
-  const hash = (await scryptAsync(password, salt, 64)).toString("hex");
-  return `${salt}:${hash}`;
-}
-
 async function verifyPassword(password, stored) {
   const [salt, key] = String(stored || "").split(":");
   if (!salt || !key) return false;
@@ -27,7 +20,6 @@ async function verifyPassword(password, stored) {
 }
 
 // Per-account brute-force limit: ek email par 15 min mein max 8 attempts
-// (IP limit ke saath-saath — attacker IP ghuma kar bhi ek account par nahi try kar sakta)
 const loginAccountLimiter = rateLimit({
   windowMs: 15 * 60_000,
   max: 8,
@@ -35,50 +27,46 @@ const loginAccountLimiter = rateLimit({
   message: "Bahut zyada login attempts is account par. Thodi der baad try karein."
 });
 
-router.post("/api/auth/signup", async (req, res) => {
-  const username = String(req.body?.username || "").trim();
-  const email = String(req.body?.email || "").trim().toLowerCase();
-  const password = String(req.body?.password || "");
-  const confirmPassword = String(req.body?.confirm_password || "");
+// Forgot password token spam protection: 15 min mein max 6 tokens per IP
+const forgotTokenLimiter = rateLimit({
+  windowMs: 15 * 60_000,
+  max: 6,
+  keyFn: (req) => clientIp(req),
+  message: "Too many reset token requests. Please wait a few minutes."
+});
 
-  if (username.length > 50 || email.length > 254 || password.length > 200) {
-    return res.status(400).json({ ok: false, error: "Input too long" });
-  }
-  if (username.length < 2) {
-    return res.status(400).json({ ok: false, error: "Username must be at least 2 characters" });
-  }
-  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-    return res.status(400).json({ ok: false, error: "Please enter a valid email address" });
-  }
-  if (password.length < 6) {
-    return res.status(400).json({ ok: false, error: "Password must be at least 6 characters" });
-  }
-  if (password !== confirmPassword) {
-    return res.status(400).json({ ok: false, error: "Passwords do not match" });
-  }
+// Direct web signup disabled — accounts only via Telegram Bot
+router.post("/api/auth/signup", (req, res) => {
+  return res.status(403).json({
+    ok: false,
+    error: "Sign up is only available via our Telegram Bot."
+  });
+});
 
+// Generate 32-character random token valid for 15 minutes
+router.post("/api/auth/forgot-token", forgotTokenLimiter, async (req, res) => {
   try {
-    const pwHash = await hashPassword(password);
-    // Race-safe: check-then-insert ki jagah single atomic statement.
-    // Parallel signups ab 500 nahi, clean 409 dega.
-    const inserted = await pool.query(
-      `INSERT INTO users (username, email, password_hash)
-       VALUES ($1, $2, $3)
-       ON CONFLICT (email) DO NOTHING
-       RETURNING id, username, email`,
-      [username, email, pwHash]
-    );
-    if (inserted.rowCount === 0) {
-      return res.status(409).json({ ok: false, error: "Email already registered. Please login." });
-    }
-    const user = inserted.rows[0];
-    const token = createAuthToken(user);
+    const token = crypto.randomBytes(16).toString("hex"); // exact 32 chars
+    const ip = String(clientIp(req) || "").slice(0, 120);
 
-    logLine(`AUTH SIGNUP: id=${user.id}`);
-    return res.json({ ok: true, token, user });
+    const inserted = await pool.query(
+      `INSERT INTO password_reset_tokens (token, created_ip, expires_at)
+       VALUES ($1, $2, NOW() + INTERVAL '15 minutes')
+       RETURNING token, expires_at`,
+      [token, ip]
+    );
+
+    const row = inserted.rows[0];
+    logLine(`AUTH FORGOT TOKEN created ip=${ip}`);
+    return res.json({
+      ok: true,
+      token: row.token,
+      expires_at: row.expires_at,
+      expires_in_seconds: 900
+    });
   } catch (e) {
-    logLine(`AUTH SIGNUP error: ${e.message}`);
-    return res.status(500).json({ ok: false, error: "Server error during signup" });
+    logLine(`AUTH FORGOT TOKEN error: ${e.message}`);
+    return res.status(500).json({ ok: false, error: "Could not generate reset token. Please try again." });
   }
 });
 
@@ -150,7 +138,6 @@ router.get("/api/auth/me", async (req, res) => {
       }
     });
   } catch (e) {
-    // DB fail par token data echo NahI karte (pehle purana user object leak hota tha)
     return res.status(401).json({ ok: false, error: "Not logged in" });
   }
 });
