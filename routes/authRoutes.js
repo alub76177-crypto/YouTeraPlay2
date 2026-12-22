@@ -6,6 +6,7 @@ const { logLine, clientIp } = require("../utils/helpers");
 const { rateLimit } = require("../middleware/security");
 
 const router = express.Router();
+const GMAIL_REGEX = /^[a-z0-9._%+-]+@gmail\.com$/;
 
 const scryptAsync = (pw, salt, len) =>
   new Promise((resolve, reject) => crypto.scrypt(pw, salt, len, (e, k) => (e ? reject(e) : resolve(k))));
@@ -27,12 +28,19 @@ const loginAccountLimiter = rateLimit({
   message: "Bahut zyada login attempts is account par. Thodi der baad try karein."
 });
 
-// Forgot password token spam protection: 15 min mein max 6 tokens per IP
-const forgotTokenLimiter = rateLimit({
+// Forgot password rate limits (IP + per-email)
+const forgotIpLimiter = rateLimit({
   windowMs: 15 * 60_000,
-  max: 6,
+  max: 8,
   keyFn: (req) => clientIp(req),
   message: "Too many reset token requests. Please wait a few minutes."
+});
+
+const forgotEmailLimiter = rateLimit({
+  windowMs: 15 * 60_000,
+  max: 4,
+  keyFn: (req) => String(req.body?.email || "").trim().toLowerCase().slice(0, 254) || clientIp(req),
+  message: "Too many reset requests for this Gmail. Please try again later."
 });
 
 // Direct web signup disabled — accounts only via Telegram Bot
@@ -43,30 +51,78 @@ router.post("/api/auth/signup", (req, res) => {
   });
 });
 
-// Generate 32-character random token valid for 15 minutes
-router.post("/api/auth/forgot-token", forgotTokenLimiter, async (req, res) => {
-  try {
-    const token = crypto.randomBytes(16).toString("hex"); // exact 32 chars
-    const ip = String(clientIp(req) || "").slice(0, 120);
+// Verify Gmail exists in DB, then generate a 32-char token valid for 15 minutes
+router.post("/api/auth/forgot-token", forgotIpLimiter, forgotEmailLimiter, async (req, res) => {
+  const email = String(req.body?.email || "").trim().toLowerCase();
 
-    const inserted = await pool.query(
-      `INSERT INTO password_reset_tokens (token, created_ip, expires_at)
-       VALUES ($1, $2, NOW() + INTERVAL '15 minutes')
-       RETURNING token, expires_at`,
-      [token, ip]
+  if (!email || email.length > 254 || !GMAIL_REGEX.test(email)) {
+    return res.status(400).json({
+      ok: false,
+      error: "Invalid Gmail address. Please enter a valid @gmail.com address."
+    });
+  }
+
+  let client;
+  try {
+    const found = await pool.query(
+      "SELECT id, email, telegram_id FROM users WHERE email = $1",
+      [email]
     );
 
+    if (found.rows.length === 0) {
+      return res.status(404).json({
+        ok: false,
+        error: "Invalid Gmail. No account found with this Gmail address."
+      });
+    }
+
+    const user = found.rows[0];
+    if (!user.telegram_id) {
+      return res.status(400).json({
+        ok: false,
+        error: "This account is not linked to Telegram. Password reset requires a Telegram-linked account."
+      });
+    }
+
+    const ip = String(clientIp(req) || "").slice(0, 120);
+    const token = crypto.randomBytes(16).toString("hex"); // exact 32 chars
+
+    client = await pool.connect();
+    await client.query("BEGIN");
+
+    // Invalidate any older unused token for this user so only the latest works
+    await client.query(
+      "DELETE FROM password_reset_tokens WHERE user_id = $1 AND used_at IS NULL",
+      [user.id]
+    );
+
+    const inserted = await client.query(
+      `INSERT INTO password_reset_tokens (token, user_id, email, created_ip, expires_at)
+       VALUES ($1, $2, $3, $4, NOW() + INTERVAL '15 minutes')
+       RETURNING token, expires_at`,
+      [token, user.id, user.email, ip]
+    );
+
+    await client.query("COMMIT");
+
     const row = inserted.rows[0];
-    logLine(`AUTH FORGOT TOKEN created ip=${ip}`);
+    logLine(`AUTH FORGOT TOKEN created user_id=${user.id} ip=${ip}`);
     return res.json({
       ok: true,
       token: row.token,
+      email: user.email,
       expires_at: row.expires_at,
       expires_in_seconds: 900
     });
   } catch (e) {
+    if (client) await client.query("ROLLBACK").catch(() => {});
     logLine(`AUTH FORGOT TOKEN error: ${e.message}`);
-    return res.status(500).json({ ok: false, error: "Could not generate reset token. Please try again." });
+    return res.status(500).json({
+      ok: false,
+      error: "Could not generate reset token. Please try again."
+    });
+  } finally {
+    if (client) client.release();
   }
 });
 
