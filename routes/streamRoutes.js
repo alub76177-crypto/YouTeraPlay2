@@ -1,0 +1,447 @@
+const express = require("express");
+const { pool } = require("../db/pool");
+const { cookieHeader, PLAYLIST_TTL, CACHE_TTL } = require("../config/env");
+const {
+  logLine,
+  surlOf,
+  validShareUrl,
+  normalizeToken,
+  extractThumbnail,
+  baseUrlOf,
+  signWorkerUrl,
+  buildStreamUrl,
+  tokenFromFastStreamUrl,
+  verifyStreamAccess
+} = require("../utils/helpers");
+const { decodeBearerUser } = require("../utils/auth");
+const { resolveShare, resolveDlink } = require("../services/terabox");
+const { reservePlay, releasePlay, getUserEntitlementsById } = require("../services/quotaService");
+const ads = require("../services/adService");
+const { fetchAllPlaylists } = require("../services/streamResolver");
+
+const router = express.Router();
+
+async function handleCreateInner(req, res, ctx) {
+  const p = req.method === "POST" ? req.body || {} : req.query || {};
+  const url = (p.url || "").trim();
+  const pwd = (p.pwd || "").trim();
+  const nameFilter = (p.file || "").trim() || null;
+  const fsId = (p.fs_id || "").trim() || null;
+  const qPref = (p.q || "").trim() || null;
+  const adPass = String(p.ad_pass || "").trim();
+
+  if (!url || !validShareUrl(url)) {
+    logLine(`[ERROR] Invalid URL rejected: ${url || "(empty)"}`);
+    return res.status(400).json({ ok: false, error: "Invalid TeraBox share URL" });
+  }
+  const surl = surlOf(url);
+  if (!surl) {
+    return res.status(400).json({ ok: false, error: "Invalid share URL" });
+  }
+  if (qPref && !["1080", "720", "480", "360"].includes(qPref)) {
+    return res.status(400).json({ ok: false, error: "Supported quality: 1080, 720, 480, 360" });
+  }
+  ctx.surl = surl;
+
+  // ---- ATOMIC quota reserve (resolve se pehle) ----
+  // Race-proof: parallel /create calls ab quota check pass karke unlimited
+  // plays nahi le sakte — increment ek hi guarded statement mein hota hai.
+  const rsv = await reservePlay(req, surl);
+  if (!rsv.ok) {
+    const quota = rsv.state;
+    if (ads.config.enabled) {
+      // Limit ke baad har video se pehle ek ad zaroori (ad_pass = 1 play)
+      const passNonce = await ads.consumePass(req, adPass);
+      if (!passNonce) {
+        return res.status(402).json({
+          ok: false,
+          code: "AD_REQUIRED",
+          role: quota.role,
+          used: quota.used,
+          limit: quota.limit,
+          ad_min_seconds: ads.config.minSeconds,
+          error: "Limit khatam. Video chalane ke liye ek ad dekhna hoga."
+        });
+      }
+      ctx.passId = passNonce;
+    } else {
+      return res.status(429).json({
+        ok: false,
+        code: "QUOTA_EXCEEDED",
+        role: quota.role,
+        used: quota.used,
+        limit: quota.limit,
+        reset_in_seconds: quota.reset_in_seconds,
+        error: quota.role === "guest"
+          ? "Guest limit reached. Please login for more plays."
+          : "Too many requests, please try again later."
+      });
+    }
+  } else if (rsv.state.charged) {
+    ctx.reserved = true; // resolve fail hua to wrapper releasePlay() karega
+  }
+
+  const base = baseUrlOf(req);
+
+  try {
+    // 1. Check active cache in `videos` table (CACHE_TTL window)
+    const existingRes = await pool.query(
+      `
+      SELECT v.*, t.title, t.size_mb, t.duration_s, t.thumbnail_url,
+             EXTRACT(EPOCH FROM (v.expires_at - NOW()))::INT AS rem_seconds
+      FROM videos v
+      LEFT JOIN thumbnails t ON v.surl = t.surl
+      WHERE v.surl = $1 AND v.expires_at > NOW()
+      `,
+      [surl]
+    );
+
+    if (existingRes.rows.length > 0) {
+      const existing = existingRes.rows[0];
+      await pool.query("UPDATE thumbnails SET views = views + 1, last_viewed_at = NOW() WHERE surl = $1", [surl]);
+
+      const rem = Math.max(0, existing.rem_seconds || 0);
+      const downloadExpTs = Math.floor(Date.now() / 1000) + Math.max(60, rem);
+
+      const _uCached = decodeBearerUser(req);
+      const _entCached = await getUserEntitlementsById(_uCached && _uCached.id);
+      const allowHd = Boolean(_entCached.hdUnlocked);
+
+      // Har quality ka RAW token DB-stored URL se nikaalo, phir FRESH signed
+      // URL banao (tunnel base badalne par bhi URLs hamesha current hote hain).
+      const qTok = {};
+      for (const n of ["1080", "720", "480", "360"]) qTok[n] = tokenFromFastStreamUrl(existing[`url_${n}`]);
+
+      const signedQualities = {
+        "1080": allowHd && qTok["1080"] ? buildStreamUrl(base, qTok["1080"]) : "",
+        "720": allowHd && qTok["720"] ? buildStreamUrl(base, qTok["720"]) : "",
+        "480": qTok["480"] ? buildStreamUrl(base, qTok["480"]) : "",
+        "360": qTok["360"] ? buildStreamUrl(base, qTok["360"]) : ""
+      };
+
+      // Play token: qPref (agar allowed hai) -> default -> SD fallback
+      let playTok = "";
+      let outQuality = "";
+      const prefOk = qPref && (allowHd || qPref === "480" || qPref === "360") && qTok[qPref];
+      if (prefOk) {
+        playTok = qTok[qPref];
+        outQuality = `M3U8_AUTO_${qPref}`;
+      } else if (!allowHd && (existing.default_quality === "M3U8_AUTO_1080" || existing.default_quality === "M3U8_AUTO_720")) {
+        playTok = qTok["480"] || qTok["360"] || "";
+        outQuality = qTok["480"] ? "M3U8_AUTO_480" : "M3U8_AUTO_360";
+      } else {
+        playTok = existing.token || "";
+        outQuality = existing.default_quality || "";
+      }
+      if (!playTok) {
+        return res.status(403).json({ ok: false, code: "HD_ONLY", error: "Is video ka SD version available nahi hai." });
+      }
+
+      logLine(`[CACHED URL] surl=${surl} | file="${existing.title || surl}" | rem=${rem}s`);
+
+      return res.json({
+        ok: true,
+        reused: true,
+        tier: _entCached.tier,
+        hd_unlocked: allowHd,
+        downloads_unlocked: Boolean(_entCached.downloadsUnlocked),
+        surl,
+        play_url: buildStreamUrl(base, playTok),
+        // NOTE: raw `token` field response se hata diya — purane version mein
+        // HD token yahan leak ho raha tha aur /fast_stream bina auth ke tha.
+        file: existing.title || surl,
+        size_mb: Number(existing.size_mb || 0),
+        quality: outQuality,
+        qualities: signedQualities,
+        dlink: _entCached.downloadsUnlocked ? (existing.dlink || "") : "",
+        download_url: _entCached.downloadsUnlocked && existing.dlink ? signWorkerUrl(existing.dlink, downloadExpTs) : "",
+        duration_s: existing.duration_s || 0,
+        thumbnail_url: existing.thumbnail_url || "",
+        expires_in_seconds: rem,
+        resolve_seconds: 0.0
+      });
+    }
+
+    // 2. Resolve fresh from TeraBox (All qualities + dlink)
+    const cookie = cookieHeader();
+    if (!cookie) {
+      logLine(`[ERROR] TERABOX_COOKIE missing for surl=${surl}`);
+      return res.status(400).json({ ok: false, error: "TERABOX_COOKIE missing" });
+    }
+
+    const t0 = Date.now();
+    // Segment URLs worker par PLAYLIST_TTL tak valid rahenge (cache se lambe —
+    // already-loaded playlist ka playback cache expire hone ke baad bhi na toote).
+    const expTs = Math.floor(t0 / 1000) + PLAYLIST_TTL;
+
+    const { data, err } = await resolveShare(url, cookie, nameFilter, fsId, pwd);
+    if (!data) {
+      logLine(`[ERROR] Resolve failed | surl=${surl} | reason=${err}`);
+      return res.status(400).json({ ok: false, error: err });
+    }
+
+    const doms = [
+      ...new Set([data.domain, "dm.terabox.app", "dm.1024tera.com"].filter(Boolean))
+    ].sort((a, b) => (a.startsWith("dm.") ? 0 : 1) - (b.startsWith("dm.") ? 0 : 1));
+
+    const [pl, rawDlink] = await Promise.all([
+      fetchAllPlaylists(data, surl, cookie, expTs, qPref, doms),
+      resolveDlink(data, surl, cookie)
+    ]);
+
+    if (!pl.ok) {
+      logLine(`[ERROR] Playlist failed | surl=${surl} | file="${data.picked?.server_filename || ""}" | reason=${pl.err}`);
+      return res.status(400).json({ ok: false, error: pl.err });
+    }
+
+    const fileName = String(data.picked.server_filename || "video");
+    const sizeMb = Math.round((Number(data.picked.size || 0) / 1048576) * 100) / 100;
+    const rawThumb = extractThumbnail(data.picked);
+
+    const qTok = { "1080": "", "720": "", "480": "", "360": "" };
+    const playlistsMap = {};
+
+    for (const qNum of ["1080", "720", "480", "360"]) {
+      if (pl.validMap[qNum]) {
+        const item = pl.validMap[qNum];
+        qTok[qNum] = item.token;
+        playlistsMap[item.token] = item.text;
+      }
+    }
+
+    const downloadUrl = rawDlink ? signWorkerUrl(rawDlink, expTs) : "";
+
+    // Save to `thumbnails` table
+    await pool.query(
+      `
+      INSERT INTO thumbnails (surl, share_url, title, thumbnail_url, size_mb, duration_s, views)
+      VALUES ($1, $2, $3, $4, $5, $6, 1)
+      ON CONFLICT (surl) DO UPDATE SET
+        views = thumbnails.views + 1,
+        thumbnail_url = CASE
+          WHEN EXCLUDED.thumbnail_url <> '' THEN EXCLUDED.thumbnail_url
+          ELSE thumbnails.thumbnail_url
+        END
+      `,
+      [surl, url, fileName, rawThumb, sizeMb, pl.duration]
+    );
+
+    // Save to `videos` table (raw tokens + dlink + CACHE_TTL expiry)
+    await pool.query(
+      `
+      INSERT INTO videos (
+        surl, token, url_1080, url_720, url_480, url_360, dlink,
+        default_quality, playlist_text, playlists_map, created_at, expires_at
+      )
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10::jsonb, NOW(), NOW() + ($11 || ' seconds')::INTERVAL)
+      ON CONFLICT (surl) DO UPDATE SET
+        token = EXCLUDED.token,
+        url_1080 = EXCLUDED.url_1080,
+        url_720 = EXCLUDED.url_720,
+        url_480 = EXCLUDED.url_480,
+        url_360 = EXCLUDED.url_360,
+        dlink = EXCLUDED.dlink,
+        default_quality = EXCLUDED.default_quality,
+        playlist_text = EXCLUDED.playlist_text,
+        playlists_map = EXCLUDED.playlists_map,
+        created_at = NOW(),
+        expires_at = EXCLUDED.expires_at
+      `,
+      [
+        surl,
+        pl.defaultToken,
+        qTok["1080"] ? `${base}/fast_stream?token=${qTok["1080"]}.m3u8` : "",
+        qTok["720"] ? `${base}/fast_stream?token=${qTok["720"]}.m3u8` : "",
+        qTok["480"] ? `${base}/fast_stream?token=${qTok["480"]}.m3u8` : "",
+        qTok["360"] ? `${base}/fast_stream?token=${qTok["360"]}.m3u8` : "",
+        rawDlink || "",
+        pl.defaultQuality,
+        pl.defaultText,
+        JSON.stringify(playlistsMap),
+        String(CACHE_TTL)
+      ]
+    );
+
+    const elapsed = Math.round(((Date.now() - t0) / 1000) * 10) / 10;
+    const foundQs = Object.keys(pl.validMap).join(",");
+    logLine(`[NEW URL] surl=${surl} | file="${fileName}" | qualities=[${foundQs}] | dlink=${Boolean(rawDlink)} | time=${elapsed}s`);
+
+    const _uFresh = decodeBearerUser(req);
+    const _entFresh = await getUserEntitlementsById(_uFresh && _uFresh.id);
+    const allowHd = Boolean(_entFresh.hdUnlocked);
+
+    const signedQualities = {
+      "1080": allowHd && qTok["1080"] ? buildStreamUrl(base, qTok["1080"]) : "",
+      "720": allowHd && qTok["720"] ? buildStreamUrl(base, qTok["720"]) : "",
+      "480": qTok["480"] ? buildStreamUrl(base, qTok["480"]) : "",
+      "360": qTok["360"] ? buildStreamUrl(base, qTok["360"]) : ""
+    };
+
+    // Play token: qPref (allowed) -> default -> SD fallback for free users
+    let playTok = "";
+    let outQuality = "";
+    const prefOkFresh = qPref && (allowHd || qPref === "480" || qPref === "360") && qTok[qPref];
+    if (prefOkFresh) {
+      playTok = qTok[qPref];
+      outQuality = `M3U8_AUTO_${qPref}`;
+    } else if (!allowHd && (pl.defaultQuality === "M3U8_AUTO_1080" || pl.defaultQuality === "M3U8_AUTO_720")) {
+      playTok = qTok["480"] || qTok["360"] || "";
+      outQuality = qTok["480"] ? "M3U8_AUTO_480" : "M3U8_AUTO_360";
+    } else {
+      playTok = pl.defaultToken || "";
+      outQuality = pl.defaultQuality || "";
+    }
+    if (!playTok) {
+      return res.status(403).json({ ok: false, code: "HD_ONLY", error: "Is video ka SD version available nahi hai." });
+    }
+
+    return res.json({
+      ok: true,
+      reused: false,
+      tier: _entFresh.tier,
+      hd_unlocked: allowHd,
+      downloads_unlocked: Boolean(_entFresh.downloadsUnlocked),
+      surl,
+      play_url: buildStreamUrl(base, playTok),
+      // NOTE: raw `token` field response se hata diya (HD bypass fix)
+      file: fileName,
+      size_mb: sizeMb,
+      quality: outQuality,
+      qualities: signedQualities,
+      dlink: _entFresh.downloadsUnlocked ? (rawDlink || "") : "",
+      download_url: _entFresh.downloadsUnlocked ? downloadUrl : "",
+      segments: pl.segments,
+      duration_s: pl.duration,
+      thumbnail_url: rawThumb,
+      expires_in_seconds: CACHE_TTL,
+      resolve_seconds: elapsed
+    });
+  } catch (e) {
+    logLine(`[ERROR] CREATE exception | surl=${surl} | ${e.message}`);
+    res.status(500).json({ ok: false, error: "Unable to resolve this link" });
+  }
+}
+
+// Wrapper: ad_pass refund + quota release (agar resolve fail ho gaya)
+async function handleCreate(req, res) {
+  const ctx = { passId: null, reserved: false, surl: "" };
+  try {
+    await handleCreateInner(req, res, ctx);
+  } catch (e) {
+    logLine(`[ERROR] CREATE wrapper | ${e.message}`);
+    if (!res.headersSent) res.status(500).json({ ok: false, error: "Unable to resolve this link" });
+  } finally {
+    if (res.statusCode >= 400) {
+      if (ctx.reserved && ctx.surl) {
+        await releasePlay(req, ctx.surl).catch(() => {});
+      }
+      if (ctx.passId) {
+        await ads.refundPass(ctx.passId).catch(() => {});
+      }
+    }
+  }
+}
+
+router.get("/create", handleCreate);
+router.post("/create", handleCreate);
+
+// Direct Download endpoint (/download?surl=...)
+router.get("/download", async (req, res) => {
+  const surl = (req.query.surl || "").trim();
+  if (!surl) return res.status(400).json({ ok: false, error: "Missing surl" });
+
+  // Downloads sirf All-Access premium ke liye
+  const _dlUser = decodeBearerUser(req);
+  const _dlEnt = await getUserEntitlementsById(_dlUser && _dlUser.id);
+  if (!_dlEnt.downloadsUnlocked) {
+    return res.status(403).json({ ok: false, code: "PREMIUM_REQUIRED", error: "Download ke liye All-Access premium chahiye." });
+  }
+
+  try {
+    const { rows } = await pool.query(
+      `SELECT dlink, EXTRACT(EPOCH FROM (expires_at - NOW()))::INT AS rem
+       FROM videos WHERE surl = $1 AND expires_at > NOW()`,
+      [surl]
+    );
+    if (!rows.length || !rows[0].dlink) {
+      logLine(`[ERROR] Download link missing/expired | surl=${surl}`);
+      return res.status(404).json({ ok: false, error: "Active download link not found. Resolve video first." });
+    }
+    logLine(`[DOWNLOAD] Served dlink | surl=${surl}`);
+    const expTs = Math.floor(Date.now() / 1000) + Math.max(60, rows[0].rem || 3600);
+    try { const u = decodeBearerUser(req); if (u && surl) { await pool.query("INSERT INTO watch_history (user_id, surl, watched_at) VALUES ($1, $2, NOW()) ON CONFLICT (user_id, surl) DO UPDATE SET watched_at = NOW()", [u.id, surl]); } } catch (_) {}
+    return res.json({
+      ok: true,
+      surl,
+      dlink: rows[0].dlink,
+      download_url: signWorkerUrl(rows[0].dlink, expTs)
+    });
+  } catch (e) {
+    return res.status(500).json({ ok: false, error: "Server error" });
+  }
+});
+
+// Serve M3U8 Playlist — SIRF signed access link par (/fast_stream)
+// Ab yahan bina valid `exp` + `k` signature ke kuch nahi milta. Raw token
+// yaad karke ya DB leak se token utha kar koi stream nahi khol sakta.
+router.all("/fast_stream", async (req, res) => {
+  if (req.method !== "GET" && req.method !== "HEAD") {
+    return res.status(405).end();
+  }
+  const rawToken = normalizeToken(req.query.token);
+  if (!rawToken) {
+    return res.status(403).json({ ok: false, error: "Missing token" });
+  }
+  if (!verifyStreamAccess(rawToken, req.query.exp, req.query.k)) {
+    logLine(`[SECURITY] fast_stream denied (bad signature) | token=${rawToken.slice(0, 14)}... | ip=${req.ip || ""}`);
+    return res.status(403).json({
+      ok: false,
+      error: "Invalid or expired stream link. Create a new link."
+    });
+  }
+
+  try {
+    const { rows } = await pool.query(
+      `SELECT v.surl, v.token, v.url_1080, v.url_720, v.url_480, v.url_360,
+              v.playlist_text, v.playlists_map, t.title
+       FROM videos v
+       LEFT JOIN thumbnails t ON v.surl = t.surl
+       WHERE v.expires_at > NOW() AND (v.token = $1 OR v.playlists_map ? $1)`,
+      [rawToken]
+    );
+
+    if (!rows.length) {
+      logLine(`[ERROR] Stream token invalid/expired | token=${rawToken.slice(0, 14)}...`);
+      return res.status(403).json({
+        ok: false,
+        error: "Invalid or expired stream link. Create a new link."
+      });
+    }
+
+    const row = rows[0];
+    const text =
+      (row.playlists_map && row.playlists_map[rawToken]) || row.playlist_text;
+
+    let qLabel = "auto";
+    for (const q of ["1080", "720", "480", "360"]) {
+      if (row[`url_${q}`] && row[`url_${q}`].includes(rawToken)) {
+        qLabel = `${q}p`;
+        break;
+      }
+    }
+
+    // Signed playlist kabhi cache nahi honi chahiye (proxy/CDN par bhi)
+    res.set("Content-Type", "application/vnd.apple.mpegurl");
+    res.set("Content-Length", String(Buffer.byteLength(text, "utf8")));
+    res.set("Cache-Control", "no-store, private");
+    if (req.method === "HEAD") return res.status(200).end();
+
+    logLine(`[SERVED] surl=${row.surl} | q=${qLabel} | size=${Math.floor(text.length / 1024)}KB | file="${row.title || row.surl}"`);
+    return res.send(text);
+  } catch (e) {
+    logLine(`[ERROR] fast_stream exception | ${e.message}`);
+    return res.status(500).json({ ok: false, error: "Server error" });
+  }
+});
+
+module.exports = router;
