@@ -1,5 +1,7 @@
 const crypto = require("crypto");
-const TelegramBot = require("node-telegram-bot-api");
+const tgPkg = require("node-telegram-bot-api");
+const TelegramBot = typeof tgPkg === "function" ? tgPkg : (tgPkg.default || tgPkg.TelegramBot);
+
 const { pool } = require("../db/pool");
 const { logLine } = require("../utils/helpers");
 
