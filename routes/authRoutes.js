@@ -1,7 +1,7 @@
 const express = require("express");
 const crypto = require("crypto");
 const { pool } = require("../db/pool");
-const { createAuthToken, verifyAuthToken } = require("../utils/auth");
+const { createAuthToken, verifyAuthToken, getBearerUser, TOKEN_TTL_SECONDS } = require("../utils/auth");
 const { logLine, clientIp } = require("../utils/helpers");
 const { rateLimit } = require("../middleware/security");
 
@@ -147,13 +147,33 @@ router.post("/api/auth/login", loginAccountLimiter, async (req, res) => {
       premium_plan: isPrem ? row.premium_plan : null,
       premium_until: isPrem ? row.premium_until : null
     };
-    const token = createAuthToken(user);
+    const sid = crypto.randomBytes(24).toString("hex");
+    await pool.query(
+      "INSERT INTO user_sessions (sid, user_id, expires_at) VALUES ($1, $2, NOW() + ($3 || ' seconds')::INTERVAL)",
+      [sid, user.id, String(TOKEN_TTL_SECONDS)]
+    );
+    const token = createAuthToken(user, sid);
 
     logLine(`AUTH LOGIN: id=${user.id}`);
     return res.json({ ok: true, token, user });
   } catch (e) {
     logLine(`AUTH LOGIN error: ${e.message}`);
     return res.status(500).json({ ok: false, error: "Server error during login" });
+  }
+});
+
+// Logout: isi device ka token server par cancel
+router.post("/api/auth/logout", async (req, res) => {
+  const user = getBearerUser(req);
+  try {
+    if (user) {
+      await pool.query("DELETE FROM user_sessions WHERE sid = $1 AND user_id = $2", [user.sid, user.id]);
+      logLine(`AUTH LOGOUT: id=${user.id}`);
+    }
+    return res.json({ ok: true });
+  } catch (e) {
+    logLine(`AUTH LOGOUT error: ${e.message}`);
+    return res.status(500).json({ ok: false, error: "Server error during logout" });
   }
 });
 
