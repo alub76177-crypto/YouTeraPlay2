@@ -117,6 +117,17 @@ async function initDb() {
     DELETE FROM password_reset_tokens WHERE user_id IS NULL;
   `);
 
+  // Har login ka apna session; logout par row delete -> token band
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS user_sessions (
+      sid TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      expires_at TIMESTAMPTZ NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_user_sessions_user ON user_sessions (user_id);
+  `);
+
   // Purane videos public hi rahenge (DEFAULT TRUE se bharte hain), naye private
   await pool.query(`
     ALTER TABLE thumbnails ADD COLUMN IF NOT EXISTS is_public BOOLEAN NOT NULL DEFAULT TRUE;
