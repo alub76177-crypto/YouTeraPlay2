@@ -1,4 +1,5 @@
 const crypto = require("crypto");
+const net = require("net");
 const {
   CF_WORKER_PROXY,
   SIGN_SECRET,
@@ -78,6 +79,25 @@ function isPrivateAddr(a) {
   );
 }
 
+// Cloudflare (orange cloud) ke IP ranges: https://www.cloudflare.com/ips
+const CLOUDFLARE_RANGES = [
+  "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18",
+  "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17",
+  "162.158.0.0/15", "104.16.0.0/13", "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+  "2400:cb00::/32", "2606:4700::/32", "2803:f800::/32", "2405:b500::/32", "2405:8100::/32",
+  "2a06:98c0::/29", "2c0f:f248::/32"
+];
+const cloudflareList = new net.BlockList();
+for (const range of CLOUDFLARE_RANGES) {
+  const [addr, bits] = range.split("/");
+  cloudflareList.addSubnet(addr, Number(bits), addr.includes(":") ? "ipv6" : "ipv4");
+}
+
+function isCloudflareAddr(a) {
+  const family = net.isIP(a);
+  return family !== 0 && cloudflareList.check(a, family === 6 ? "ipv6" : "ipv4");
+}
+
 const IPV4_RE = /^(\d{1,3}\.){3}\d{1,3}$/;
 const IPV6_RE = /^[0-9a-fA-F:]+$/;
 
@@ -89,14 +109,14 @@ function isPlausibleIp(v) {
 }
 
 // Real client IP.
-// - TRUST_PROXY_HEADERS=true (Cloudflare tunnel/proxy): SIRF local/private connection
-//   se aaye requests par cf-connecting-ip maana jaata hai. x-forwarded-for par
+// - TRUST_PROXY_HEADERS=true: SIRF Cloudflare (orange cloud) IP ya local/private
+//   connection (tunnel/nginx) se aaye requests par cf-connecting-ip maana jaata hai. x-forwarded-for par
 //   bharosa NahI karte (client-set header hai, spoof ho sakta tha — quota bypass ka
 //   pura raasta yahi tha).
 // - TRUST_PROXY_HEADERS=false (direct public exposure): socket address hi sach hai.
 function clientIp(req) {
   const remote = String(req.socket?.remoteAddress || "").replace(/^::ffff:/, "");
-  if (TRUST_PROXY_HEADERS && isPrivateAddr(remote)) {
+  if (TRUST_PROXY_HEADERS && (isPrivateAddr(remote) || isCloudflareAddr(remote))) {
     const cf = String(req.get("cf-connecting-ip") || "").trim();
     if (cf && isPlausibleIp(cf)) return cf;
   }
