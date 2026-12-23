@@ -347,7 +347,7 @@
             <input type="email" id="forgotEmailInput" class="ytp-forgot-input" placeholder="Enter registered @gmail.com" autocomplete="email" required>
             <button type="submit" class="ytp-primary-btn" id="forgotEmailSubmitBtn">Get Reset Token</button>
           </form>
-          <button type="button" class="ytp-back-btn" id="backFromForgotEmailBtn">← Back to Login</button>
+          <button type="button" class="ytp-back-btn" id="backFromForgotEmailBtn">鈫� Back to Login</button>
         </div>
 
         <div id="forgotTokenStep" class="ytp-forgot-step" style="display:none;">
@@ -372,7 +372,7 @@
             <span>Change Password via Telegram</span>
           </a>
           <button type="button" class="ytp-link-btn" id="changeForgotEmailBtn">Use a different Gmail</button>
-          <button type="button" class="ytp-back-btn" id="backFromForgotBtn">← Back to Login</button>
+          <button type="button" class="ytp-back-btn" id="backFromForgotBtn">鈫� Back to Login</button>
         </div>
       `;
       modalCard.appendChild(forgotPanel);
@@ -739,6 +739,14 @@
 
   if (logoutBtn) {
     logoutBtn.addEventListener("click", () => {
+      const token = localStorage.getItem(TOKEN_KEY);
+      if (token) {
+        fetch("/api/auth/logout", {
+          method: "POST",
+          headers: { Authorization: "Bearer " + token },
+          keepalive: true
+        }).catch(() => {});
+      }
       localStorage.removeItem(TOKEN_KEY);
       localStorage.removeItem(USER_KEY);
       renderAuthState(null);
