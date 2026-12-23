@@ -93,6 +93,7 @@ setInterval(async () => {
       logLine(`Auto-cleanup: ${r.rowCount} expired videos removed (thumbnails preserved)`);
     }
     await pool.query("DELETE FROM ad_sessions WHERE created_at < NOW() - INTERVAL '2 days'");
+    await pool.query("DELETE FROM user_sessions WHERE expires_at <= NOW()");
     await cleanupPlayQuotas(); // purane quota rows purge (DB bloat fix)
   } catch (e) {
     logLine(`Cleanup error: ${e.message}`);
