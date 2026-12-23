@@ -39,6 +39,15 @@ if (WEAK_SECRETS.includes(SIGN_SECRET) || SIGN_SECRET.length < 32) {
   );
 }
 
+// ---- AUTH_SECRET: sirf login token ke liye. SIGN_SECRET se alag, Worker me NAHI dalna ----
+const AUTH_SECRET = (process.env.AUTH_SECRET || "").trim();
+if (AUTH_SECRET.length < 32 || AUTH_SECRET === SIGN_SECRET) {
+  throw new Error(
+    "AUTH_SECRET missing/weak hai. .env mein kam se kam 32 character ka random secret set karein (SIGN_SECRET se alag).\n" +
+      "Generate karne ke liye: node -e \"console.log(require('crypto').randomBytes(48).toString('hex'))\""
+  );
+}
+
 const APP_ID = "250528";
 const UA_DESKTOP =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36";
@@ -107,6 +116,7 @@ module.exports = {
   STREAM_ACCESS_TTL,
   TRUST_PROXY_HEADERS,
   SIGN_SECRET,
+  AUTH_SECRET,
   APP_ID,
   UA_DESKTOP,
   HLS_QUALITIES,
